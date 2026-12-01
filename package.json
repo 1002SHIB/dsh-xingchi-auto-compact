@@ -1,0 +1,23 @@
+{
+  "name": "@local/dsh-xingchi-auto-compact",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Native summary checkpoints before Xingchi conversation turn limits, with bounded recovery.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/1002SHIB/dsh-xingchi-auto-compact.git"
+  },
+  "engines": { "dsh": "0.2.2-rc.5" },
+  "main": "./index.js",
+  "icon": "./icon.svg",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": ["index.js", "guard.js", "policy.js", "cordis.patch.yml", "locale/*.json", "icon.svg", "README.md"],
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } }
+}

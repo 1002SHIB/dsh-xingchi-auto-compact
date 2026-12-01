@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Xingchi automatic summaries",
+    "description": "Creates native DSH summary checkpoints before the xingchi route reaches conversation turn limits. Defaults: 80 model replies or 16 user-role messages, with advance reservation for pending input and runtime context. Keeps recent history and summarizes older history in batches of at most 60 model replies and 10 user-role messages. A specific session_turn_limit_exceeded failure allows one retry per step after a successful durable reduction. Runs automatically; enter /turnguard in chat to inspect status, or disable in Plugins. Summaries use the session's configured summarizer and incur additional model calls and provider charges. No endpoint or credential changes. Uses native locks, tool pairing, persistence and preserved raw logs. The user-message threshold is conservative, not a verified official limit; user-role messages include context and checkpoints. Unavailable models, non-shrinking summaries, indivisible tool units and concurrent changes can still require intervention. Disabling restores the original DSH token-pressure behavior and retains existing checkpoints."
+  }
+}

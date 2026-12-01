@@ -1,0 +1,13 @@
+- insert:
+    - id: local-xingchi-auto-compact
+      name: '@local/dsh-xingchi-auto-compact'
+      config:
+        providers: ['xingchi']
+        modelTrigger: 80
+        userTrigger: 16
+        retainModel: 20
+        retainUser: 6
+        batchModel: 60
+        batchUser: 10
+        maxBatches: 8
+        maxRecoveryRetries: 1
