@@ -9,6 +9,9 @@ export const DEFAULTS = Object.freeze({
   batchUser: 10,
   maxBatches: 8,
   maxRecoveryRetries: 1,
+  summaryTimeoutMs: 60_000,
+  summaryBudgetMs: 120_000,
+  maxSummaryRetries: 1,
 });
 
 export function resolveSettings(input = {}) {
@@ -17,8 +20,12 @@ export function resolveSettings(input = {}) {
   const config = { ...DEFAULTS, ...input, providers: [...(input.providers ?? DEFAULTS.providers)] };
   if (!config.providers.length || config.providers.some(p => typeof p !== 'string' || !p.trim())) throw new Error('providers must contain exact non-empty route names');
   for (const key of Object.keys(DEFAULTS).filter(k => k !== 'providers')) {
-    if (!Number.isSafeInteger(config[key]) || config[key] < 1) throw new Error(`${key} must be a positive safe integer`);
+    const minimum = key === 'maxSummaryRetries' ? 0 : 1;
+    if (!Number.isSafeInteger(config[key]) || config[key] < minimum) throw new Error(`${key} must be a ${minimum === 0 ? 'non-negative' : 'positive'} safe integer`);
   }
+  if (config.summaryTimeoutMs < 10 || config.summaryTimeoutMs > 120_000) throw new Error('summaryTimeoutMs must be between 10 and 120000 milliseconds');
+  if (config.summaryBudgetMs < 10 || config.summaryBudgetMs > 300_000) throw new Error('summaryBudgetMs must be between 10 and 300000 milliseconds');
+  if (config.maxSummaryRetries > 2) throw new Error('maxSummaryRetries must not exceed 2');
   if (config.modelTrigger > 90 || config.userTrigger > 18) throw new Error('Trigger limits must leave room below 100 model replies and the observed 20 user-message limit');
   if (config.retainModel >= config.modelTrigger || config.retainUser + 1 >= config.userTrigger) throw new Error('Retention must be smaller than the trigger');
   if (config.batchModel > 70 || config.batchUser > 12) throw new Error('Summary batches must stay below 71 model replies and 14 user messages');

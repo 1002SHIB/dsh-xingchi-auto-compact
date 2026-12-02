@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { readFileSync, existsSync } from 'node:fs';
 import { countTurns, DEFAULTS, foldSurfaceRows, isTurnLimitFailure, needsCompaction, resolveSettings, selectRegion } from '../policy.js';
-import { createGuardController, visibleRows } from '../guard.js';
+import { createGuardController, isTransientSummaryFailure, visibleRows } from '../guard.js';
 import { makeProjection, apply } from '../index.js';
 const hostRequire = createRequire(pathToFileURL(join(process.env.DSH_INSTALL_DIR, 'package.json')));
 const hostImport = name => import(pathToFileURL(hostRequire.resolve(name)).href);
@@ -40,7 +40,7 @@ function synthetic(modelCount, userEvery = 0, tools = false) {
   events.push(event('user', seq++));
   return rowsForEvents(events);
 }
-function setupNative(modelCount, { userEvery = 20, tools = true, failSummary = false, mutate = false, tiny = false, delayed = false } = {}) {
+function setupNative(modelCount, { userEvery = 20, tools = true, failSummary = false, mutate = false, tiny = false, delayed = false, config = cfg, summarizeHook, flushHook } = {}) {
   const session = Session.create(randomUUID());
   const appendMessage = msg => session.append(msg.role === 'tool' ? 'tool/result' : `${msg.role}/message`, msg.role === 'user' ? msg : { message: msg, ...(msg.role === 'assistant' ? { turn: 1, step: 1, stream: [] } : {}) }, { surfaceOp: 'append' });
   appendMessage(message('system', null));
@@ -77,6 +77,10 @@ function setupNative(modelCount, { userEvery = 20, tools = true, failSummary = f
   native.summarize = async (input, owner, signal) => {
     signal.throwIfAborted();
     calls.push(input.messages);
+    if (summarizeHook) {
+      const custom = await summarizeHook({ input, agent: owner, signal, attempt: calls.length, session, appendMessage });
+      if (custom !== undefined) return custom;
+    }
     if (delayed) await new Promise((resolve, reject) => { release = resolve; signal.addEventListener('abort', () => reject(signal.reason), { once: true }); });
     signal.throwIfAborted();
     if (failSummary) throw new Error('simulated unavailable summarizer');
@@ -85,7 +89,7 @@ function setupNative(modelCount, { userEvery = 20, tools = true, failSummary = f
     return { summary, provider: 'xingchi', model: 'test', rawOutput: summary, llmStreamCall: true };
   };
   const agent = { session, options: { provider: 'xingchi', model: 'test' }, model: { current: () => ({ provider: 'xingchi', model: 'test' }) } };
-  const controller = createGuardController({ config: cfg, rowsFor: readRows, servicesFor: () => ({ compaction: native, sessions: { flush: async () => { flushes++; } } }), logger: log });
+  const controller = createGuardController({ config, rowsFor: readRows, servicesFor: () => ({ compaction: native, sessions: { flush: async () => { flushes++; if (flushHook) await flushHook({ session, attempt: flushes }); } } }), logger: log });
   const payload = { agent, signal: new AbortController().signal, messages: [], modelSelection: { provider: 'xingchi', model: 'test' }, turn: 1, step: 1 };
   return { session, appendMessage, readRows, calls, native, agent, controller, payload, flushes: () => flushes, release: () => release?.() };
 }
@@ -273,6 +277,10 @@ test('actual Cordis activation registers truthful status, attaches agents and cl
   assert.equal(commands.length, 1);
   const status = await commands[0].handler({ agent: env.agent });
   assert.match(status.text, /自动摘要保护已就绪/);
+  assert.match(status.text, /v1\.0\.1/);
+  assert.match(status.text, /单次摘要取消期限：60 秒/);
+  assert.match(status.text, /本次摘要总预算：120 秒/);
+  assert.match(status.text, /瞬态摘要重试上限：1/);
   env.agent.model.current = () => ({ provider: 'other', model: 'test' });
   assert.match((await commands[0].handler({ agent: env.agent })).text, /本会话未启用轮数保护/);
   env.agent.model.current = () => ({ provider: 'xingchi', model: 'test' });
@@ -285,6 +293,7 @@ test('manifest, localized resources, host schema and icon are complete without i
   const root = fileURLToPath(new URL('../', import.meta.url));
   const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
   assert.equal(manifest.engines.dsh, '0.2.2-rc.5');
+  assert.equal(manifest.version, '1.0.1');
   assert.equal(manifest.scripts, undefined);
   for (const file of ['index.js', 'guard.js', 'policy.js', 'cordis.patch.yml', 'README.md', 'locale/en.json', 'locale/zh.json', 'icon.svg']) assert.ok(existsSync(join(root, file)));
   for (const lang of ['en', 'zh']) {
@@ -296,4 +305,267 @@ test('manifest, localized resources, host schema and icon are complete without i
   assert.match(svg, /viewBox="0 0 36 36"/);
   assert.doesNotMatch(svg, /<script|<image|<foreignObject|<text|onload=/i);
   console.log('Verified installed runtime:', process.versions.node, process.versions.electron);
+});
+
+function transientTimeout() {
+  return Object.assign(new Error('pi-ai stream idle timeout after 300000ms'), { code: 'UNKNOWN' });
+}
+function summaryResult() {
+  const summary = [{ type: 'text', text: 'Task, constraints, completed work and next action preserved.' }];
+  return { summary, provider: 'xingchi', model: 'test', rawOutput: summary, llmStreamCall: true };
+}
+function waitForAbort(signal, onAbort = () => {}) {
+  return new Promise((resolve, reject) => {
+    const stop = () => { onAbort(); reject(signal.reason); };
+    if (signal.aborted) stop();
+    else signal.addEventListener('abort', stop, { once: true });
+  });
+}
+function assertClosedCompactions(session, expected) {
+  const events = session.snapshotEvents();
+  const starts = events.filter(event => event.type === 'compaction/start');
+  const ends = events.filter(event => event.type === 'compaction/end');
+  assert.equal(starts.length, expected);
+  assert.equal(ends.length, expected);
+  for (const start of starts) assert.equal(ends.filter(end => end.data.compactionId === start.data.compactionId).length, 1);
+}
+
+test('summary deadline settings are bounded and zero disables transient retries', () => {
+  assert.equal(cfg.summaryTimeoutMs, 60_000);
+  assert.equal(cfg.summaryBudgetMs, 120_000);
+  assert.equal(cfg.maxSummaryRetries, 1);
+  assert.equal(resolveSettings({ maxSummaryRetries: 0 }).maxSummaryRetries, 0);
+  assert.equal(resolveSettings({ summaryTimeoutMs: 10, summaryBudgetMs: 10, maxSummaryRetries: 2 }).summaryBudgetMs, 10);
+  for (const input of [{ maxSummaryRetries: -1 }, { maxSummaryRetries: 3 }, { maxSummaryRetries: 0.5 }, { summaryTimeoutMs: 9 }, { summaryTimeoutMs: 120_001 }, { summaryBudgetMs: 9 }, { summaryBudgetMs: 300_001 }, { summaryBudgetMs: Infinity }]) assert.throws(() => resolveSettings(input));
+});
+
+test('transient summary classification preserves hard terminal codes ahead of timeout causes', () => {
+  assert.equal(isTransientSummaryFailure(transientTimeout()), true);
+  assert.equal(isTransientSummaryFailure(Object.assign(new Error('connect failed'), { code: 'ETIMEDOUT' })), true);
+  for (const code of ['AUTH', 'QUOTA', 'ACCOUNT_QUOTA', 'RATE_LIMIT', 'ABORTED', 'INVALID_CONFIG', 'MAX_TOKENS']) {
+    const error = Object.assign(new Error('terminal summary failure', { cause: transientTimeout() }), { code });
+    assert.equal(isTransientSummaryFailure(error), false, code);
+  }
+  for (const status of [400, 401, 403, 408, 429]) assert.equal(isTransientSummaryFailure(Object.assign(new Error('timeout'), { status })), false, String(status));
+  assert.equal(isTransientSummaryFailure(Object.assign(new Error('unspecified failure'), { code: 'UNKNOWN' })), false);
+  const cycle = new Error('ordinary failure'); cycle.cause = cycle;
+  assert.equal(isTransientSummaryFailure(cycle), false);
+});
+
+test('known pi-ai idle timeout retries once using a strictly smaller balanced native range', async () => {
+  const env = setupNative(90, { summarizeHook: ({ attempt }) => { if (attempt === 1) throw transientTimeout(); } });
+  const decision = { kind: 'enter', messages: [], startsRequestSeries: true };
+  let delegated = 0;
+  assert.equal(await env.controller.preStep(env.payload, async () => { delegated++; return decision; }), decision);
+  assert.equal(delegated, 1);
+  assert.equal(env.calls.length, 2);
+  const first = env.calls[0].filter(message => message.role === 'assistant').length;
+  const second = env.calls[1].filter(message => message.role === 'assistant').length;
+  assert.ok(second > 0 && second < first);
+  for (const messages of env.calls) {
+    const calls = messages.filter(message => message.role === 'assistant').flatMap(message => message.content.filter(block => block.type === 'tool-call').map(block => block.id));
+    const results = messages.filter(message => message.role === 'tool').map(message => message.toolCallId);
+    assert.deepEqual(calls.sort(), results.sort());
+  }
+  assert.equal(env.flushes(), 1);
+  assertClosedCompactions(env.session, 2);
+});
+
+test('persistent transient summaries exhaust the shared retry allowance without advancing the task', async () => {
+  const env = setupNative(90, { summarizeHook: () => { throw transientTimeout(); } });
+  const before = env.session.deriveMessages();
+  let delegated = 0;
+  await assert.rejects(env.controller.preStep(env.payload, async () => { delegated++; return { kind: 'enter', messages: [] }; }), error => error.code === 'SUMMARY_FAILED');
+  assert.equal(env.calls.length, 2);
+  assert.equal(delegated, 0);
+  assert.equal(env.flushes(), 0);
+  assert.deepEqual(env.session.deriveMessages(), before);
+  assert.equal(env.session.snapshotEvents().filter(event => event.type === 'compaction/summary').length, 0);
+  assertClosedCompactions(env.session, 2);
+});
+
+test('zero transient retry setting performs only the original native attempt', async () => {
+  const env = setupNative(90, { config: resolveSettings({ maxSummaryRetries: 0 }), summarizeHook: () => { throw transientTimeout(); } });
+  await assert.rejects(env.controller.preStep(env.payload, async () => ({ kind: 'enter', messages: [] })));
+  assert.equal(env.calls.length, 1);
+  assertClosedCompactions(env.session, 1);
+});
+
+test('cooperative summary deadline aborts native work and closes its failed bracket', async () => {
+  let observed = 0;
+  const env = setupNative(90, { config: resolveSettings({ summaryTimeoutMs: 20, summaryBudgetMs: 500, maxSummaryRetries: 0 }), summarizeHook: ({ signal }) => waitForAbort(signal, () => { observed++; }) });
+  const before = env.session.deriveMessages();
+  await assert.rejects(env.controller.preStep(env.payload, async () => ({ kind: 'enter', messages: [] })));
+  assert.equal(observed, 1);
+  assert.equal(env.calls.length, 1);
+  assert.deepEqual(env.session.deriveMessages(), before);
+  assertClosedCompactions(env.session, 1);
+});
+
+test('parent cancellation is preserved and never becomes a transient summary retry', async () => {
+  const abort = new AbortController();
+  const reason = new Error('parent requested stop');
+  const started = Promise.withResolvers();
+  const env = setupNative(90, { summarizeHook: ({ signal }) => { started.resolve(); return waitForAbort(signal); } });
+  const before = env.session.deriveMessages();
+  let delegated = 0;
+  const pending = env.controller.preStep({ ...env.payload, signal: abort.signal }, async () => { delegated++; return { kind: 'enter', messages: [] }; });
+  await started.promise;
+  abort.abort(reason);
+  await assert.rejects(pending, error => error === reason);
+  assert.equal(env.calls.length, 1);
+  assert.equal(delegated, 0);
+  assert.deepEqual(env.session.deriveMessages(), before);
+  assertClosedCompactions(env.session, 1);
+});
+
+test('hard terminal summary failures with timeout causes do not retry native work', async () => {
+  for (const code of ['AUTH', 'QUOTA', 'RATE_LIMIT', 'ABORTED']) {
+    const env = setupNative(90, { summarizeHook: () => { throw Object.assign(new Error('terminal provider failure', { cause: transientTimeout() }), { code }); } });
+    const before = env.session.deriveMessages();
+    await assert.rejects(env.controller.preStep(env.payload, async () => ({ kind: 'enter', messages: [] })));
+    assert.equal(env.calls.length, 1, code);
+    assert.deepEqual(env.session.deriveMessages(), before);
+    assertClosedCompactions(env.session, 1);
+  }
+});
+
+test('summary retries stay globally bounded across successful backlog batches', async () => {
+  const env = setupNative(180, { summarizeHook: ({ attempt }) => { if (attempt !== 2) throw transientTimeout(); } });
+  let delegated = 0;
+  await assert.rejects(env.controller.preStep(env.payload, async () => { delegated++; return { kind: 'enter', messages: [] }; }));
+  assert.equal(env.calls.length, 3);
+  assert.equal(env.flushes(), 1);
+  assert.equal(delegated, 0);
+  assert.equal(env.session.snapshotEvents().filter(event => event.type === 'compaction/summary').length, 1);
+  assertClosedCompactions(env.session, 3);
+});
+
+test('the overall cooperative budget prevents another native attempt after expiry', async () => {
+  const env = setupNative(90, { config: resolveSettings({ summaryTimeoutMs: 100, summaryBudgetMs: 20, maxSummaryRetries: 2 }), summarizeHook: ({ signal }) => waitForAbort(signal) });
+  await assert.rejects(env.controller.preStep(env.payload, async () => ({ kind: 'enter', messages: [] })));
+  assert.equal(env.calls.length, 1);
+  assertClosedCompactions(env.session, 1);
+});
+
+test('persistence timeout fails closed without repeating a committed native summary', async () => {
+  const env = setupNative(90, { flushHook: () => { throw transientTimeout(); } });
+  let delegated = 0;
+  await assert.rejects(env.controller.preStep(env.payload, async () => { delegated++; return { kind: 'enter', messages: [] }; }), error => error.code === 'PERSIST_FAILED');
+  assert.equal(env.calls.length, 1);
+  assert.equal(env.flushes(), 1);
+  assert.equal(delegated, 0);
+  assert.ok(countTurns(env.readRows()).model < 80);
+  assertClosedCompactions(env.session, 1);
+});
+
+test('a partially written summary event forbids transient retry even with unchanged surface', async () => {
+  const env = setupNative(90);
+  const before = env.session.deriveMessages();
+  const append = env.session.append.bind(env.session);
+  env.session.append = (type, data, ...options) => {
+    if (type === 'user/message' && options[0]?.surfaceOp?.op === 'replace') throw transientTimeout();
+    return append(type, data, ...options);
+  };
+  await assert.rejects(env.controller.preStep(env.payload, async () => ({ kind: 'enter', messages: [] })), error => error.code === 'UNCONFIRMED_SUMMARY');
+  assert.equal(env.calls.length, 1);
+  assert.deepEqual(env.session.deriveMessages(), before);
+  assert.equal(env.session.snapshotEvents().filter(event => event.type === 'compaction/summary').length, 1);
+  assertClosedCompactions(env.session, 1);
+});
+
+test('an end marker with the wrong compaction identity forbids another summary attempt', async () => {
+  const env = setupNative(90, { summarizeHook: () => { throw transientTimeout(); } });
+  const append = env.session.append.bind(env.session);
+  env.session.append = (type, data, ...options) => append(type, type === 'compaction/end' ? { ...data, compactionId: randomUUID() } : data, ...options);
+  await assert.rejects(env.controller.preStep(env.payload, async () => ({ kind: 'enter', messages: [] })), error => error.code === 'UNCONFIRMED_SUMMARY');
+  assert.equal(env.calls.length, 1);
+  const events = env.session.snapshotEvents();
+  assert.equal(events.filter(event => event.type === 'compaction/start').length, 1);
+  assert.equal(events.filter(event => event.type === 'compaction/end').length, 1);
+  assert.notEqual(events.find(event => event.type === 'compaction/start').data.compactionId, events.find(event => event.type === 'compaction/end').data.compactionId);
+});
+
+test('a replacement followed by a failed close cannot release a second native transaction', async () => {
+  const env = setupNative(90);
+  const append = env.session.append.bind(env.session);
+  env.session.append = (type, data, ...options) => { if (type === 'compaction/end') throw transientTimeout(); return append(type, data, ...options); };
+  await assert.rejects(env.controller.preStep(env.payload, async () => ({ kind: 'enter', messages: [] })), error => error.code === 'UNCONFIRMED_SUMMARY');
+  assert.equal(env.calls.length, 1);
+  assert.ok(env.session.surface.replaceGeneration > 0);
+  assert.equal(env.session.snapshotEvents().filter(event => event.type === 'compaction/end').length, 0);
+});
+
+test('late successful native settlement remains serialized after the cooperative deadline', async () => {
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let childSignal;
+  let pendingSettled = false;
+  const env = setupNative(90, { config: resolveSettings({ summaryTimeoutMs: 20, summaryBudgetMs: 500 }), summarizeHook: async ({ signal }) => { childSignal = signal; started.resolve(); await release.promise; return summaryResult(); } });
+  const decision = { kind: 'enter', messages: [] };
+  const pending = env.controller.preStep(env.payload, async () => decision);
+  void pending.then(() => { pendingSettled = true; }, () => { pendingSettled = true; });
+  await started.promise;
+  await new Promise(resolve => setTimeout(resolve, 35));
+  try {
+    assert.equal(childSignal.aborted, true);
+    assert.equal(pendingSettled, false);
+    await assert.rejects(env.controller.preStep(env.payload, async () => decision), error => error.code === 'BUSY');
+    assert.equal(env.calls.length, 1);
+  } finally {
+    release.resolve();
+  }
+  assert.equal(await pending, decision);
+  assert.equal(env.calls.length, 1);
+  assert.equal(env.flushes(), 1);
+  assertClosedCompactions(env.session, 1);
+});
+
+test('owned deadline cancellation can retry SDK abort errors after native settlement', async () => {
+  const env = setupNative(90, {
+    config: resolveSettings({ summaryTimeoutMs: 20, summaryBudgetMs: 1000 }),
+    summarizeHook: ({ signal, attempt }) => {
+      if (attempt !== 1) return;
+      return new Promise((resolve, reject) => signal.addEventListener('abort', () => reject(Object.assign(new Error('SDK cancelled the summary', { cause: signal.reason }), { code: 'ABORTED' })), { once: true }));
+    },
+  });
+  const decision = { kind: 'enter', messages: [] };
+  assert.equal(await env.controller.preStep(env.payload, async () => decision), decision);
+  assert.equal(env.calls.length, 2);
+  assert.equal(env.flushes(), 1);
+  assert.ok(env.calls[1].length < env.calls[0].length);
+  assertClosedCompactions(env.session, 2);
+});
+
+test('a deadline does not mask a late authentication rejection as a retryable timeout', async () => {
+  const env = setupNative(90, {
+    config: resolveSettings({ summaryTimeoutMs: 20, summaryBudgetMs: 1000 }),
+    summarizeHook: ({ signal }) => new Promise((resolve, reject) => signal.addEventListener('abort', () => reject(Object.assign(new Error('invalid API key', { cause: signal.reason }), { code: 'AUTH', status: 401 })), { once: true })),
+  });
+  const before = env.session.deriveMessages();
+  await assert.rejects(env.controller.preStep(env.payload, async () => { assert.fail('must not continue after AUTH'); }));
+  assert.equal(env.calls.length, 1);
+  assert.equal(env.flushes(), 0);
+  assert.deepEqual(env.session.deriveMessages(), before);
+  assertClosedCompactions(env.session, 1);
+});
+
+test('a late native commit is flushed before parent cancellation is propagated', async () => {
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const abort = new AbortController();
+  const reason = new Error('parent stopped while SDK was pending');
+  const env = setupNative(90, { summarizeHook: async () => { started.resolve(); await release.promise; return summaryResult(); } });
+  let delegated = 0;
+  const pending = env.controller.preStep({ ...env.payload, signal: abort.signal }, async () => { delegated++; return { kind: 'enter', messages: [] }; });
+  const rejected = assert.rejects(pending, error => error === reason);
+  await started.promise;
+  abort.abort(reason);
+  release.resolve();
+  await rejected;
+  assert.equal(env.calls.length, 1);
+  assert.equal(env.flushes(), 1);
+  assert.equal(delegated, 0);
+  assert.ok(countTurns(env.readRows()).model < 80);
+  assertClosedCompactions(env.session, 1);
 });

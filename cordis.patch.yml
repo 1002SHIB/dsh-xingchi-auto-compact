@@ -11,3 +11,6 @@
         batchUser: 10
         maxBatches: 8
         maxRecoveryRetries: 1
+        summaryTimeoutMs: 60000
+        summaryBudgetMs: 120000
+        maxSummaryRetries: 1

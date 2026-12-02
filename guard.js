@@ -4,8 +4,38 @@ export class TurnGuardError extends Error {
   constructor(code, message, options) { super(message, options); this.name = 'TurnGuardError'; this.code = code; }
 }
 
-// Reconcile the tiny metadata projection with actual model-visible messages. Empty
-// native nodes remain positional; message-content projections preserve identity.
+// Only retry explicit transport/time-out/server failures, never authentication,
+// quota, validation, cancellation or failures of the native commit protocol.
+export function isTransientSummaryFailure(error, ownedTimeout = false) {
+  const seen = new Set();
+  const descriptions = [];
+  for (let current = error; current && typeof current === 'object' && !seen.has(current) && seen.size < 8; current = current.cause) {
+    seen.add(current);
+    const status = Number(current.status ?? current.statusCode);
+    const code = String(current.code ?? '');
+    if ((status >= 400 && status < 500) || (status >= 500 && ![500, 502, 503, 504].includes(status))) return false;
+    if (/(?:^|_)(?:AUTH(?:ENTICATION|ORIZATION)?|PERMISSION|FORBIDDEN|QUOTA|RATE_LIMIT|INVALID(?:_REQUEST|_API_KEY|_ARGUMENT)?|SCHEMA|TOOL_PAIRING|MAX_TOKENS|PERSIST(?:ENCE)?|COMMIT)(?:_|$)/i.test(code)) return false;
+    if (!ownedTimeout && (/(?:^|_)(?:ABORT(?:ED)?|CANCEL(?:LED|ED)?)(?:_|$)/i.test(code) || current.name === 'AbortError')) return false;
+    if ([500, 502, 503, 504].includes(status)) descriptions.push('transient-server-error');
+    descriptions.push(code, String(current.message ?? ''));
+  }
+  const text = descriptions.join('\n');
+  if (/\b(?:401|402|403|429)\b|invalid api[-_ ]?key|unauthori[sz]ed|authentication fails|quota.*(?:exceed|exhaust)|rate.?limit/i.test(text)) return false;
+  return /\b(?:SUMMARY_TIMEOUT|TIMEOUT|TRANSPORT|STREAM_CLOSED|SERVER_ERROR|ETIMEDOUT|ECONNRESET|EPIPE|EAI_AGAIN|UND_ERR_CONNECT_TIMEOUT|UND_ERR_SOCKET|UND_ERR_HEADERS_TIMEOUT)\b|stream idle timeout|timed?\s*out|fetch failed|socket hang up|network (?:error|request failed)|transient-server-error|\bHTTP\s*50[0234]\b/i.test(text);
+}
+
+// A rejected promise alone is not rollback proof: native commit appends several
+// events. Require an unchanged surface and one completely closed failed bracket.
+function failedAttemptIsClosed(session, firstSeq, nodes, generation) {
+  if (session.surface.replaceGeneration !== generation || session.surface.nodes.length !== nodes.length || session.surface.nodes.some((seq, i) => seq !== nodes[i])) return false;
+  const events = session.snapshotEvents().filter(event => event.seq >= firstSeq);
+  if (events.some(event => event.type === 'compaction/summary' || (event.surfaceOp && event.surfaceOp !== 'append'))) return false;
+  const starts = events.filter(event => event.type === 'compaction/start');
+  const ends = events.filter(event => event.type === 'compaction/end');
+  return starts.length === 1 && ends.length === 1 && starts[0].data.compactionId === ends[0].data.compactionId && Boolean(ends[0].data.error);
+}
+
+// Reconcile the tiny metadata projection with actual model-visible messages.
 export function visibleRows(session, projectedRows) {
   const seqs = session.surface.nodes;
   if (seqs.length !== projectedRows.length || seqs.some((seq, i) => seq !== projectedRows[i].seq)) throw new TurnGuardError('SURFACE_MISMATCH', '轮数保护的历史索引尚未同步。');
@@ -33,25 +63,73 @@ export function createGuardController({ config, rowsFor, servicesFor, logger, on
     const services = servicesFor(agent);
     if (!services.compaction?.compactRegion) throw new TurnGuardError('NO_BACKEND', '当前代理未启用 DSH 原生摘要，轮数保护无法安全继续。');
     active.add(agent);
+    const deadline = Date.now() + config.summaryBudgetMs;
+    let retries = 0;
+    let selectionConfig = config;
     let changed = false;
+    let lastFailure;
     try {
-      for (let batch = 0; batch < config.maxBatches; batch++) {
+      for (let batch = 0; batch < config.maxBatches;) {
         signal.throwIfAborted();
         const rows = rowsFor(agent.session);
         const before = countTurns(rows);
         if ((!force || changed) && !needsCompaction(before, config, pendingUsers)) return changed;
-        const region = selectRegion(rows, config, force);
+        const region = selectRegion(rows, selectionConfig, force);
         if (!region) {
+          if (lastFailure) throw lastFailure;
           if (force && !needsCompaction(before, config, pendingUsers)) return changed;
           throw new TurnGuardError('NO_SAFE_RANGE', '历史中没有可安全摘要的完整片段；未删除历史。');
         }
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) throw new TurnGuardError('SUMMARY_TIMEOUT', '本次自动摘要的等待预算已用完，未摘要的历史仍然保留；请稍后重试。');
         const generation = agent.session.surface.replaceGeneration;
-        const result = await services.compaction.compactRegion(region.start, region.end, agent, signal);
-        signal.throwIfAborted();
+        const nodes = [...agent.session.surface.nodes];
+        // Session.seq is the next event sequence in this installed DSH version.
+        const firstSeq = agent.session.seq;
+        const timeout = new AbortController();
+        const waitMs = Math.min(config.summaryTimeoutMs, remaining);
+        const timer = setTimeout(() => timeout.abort(new TurnGuardError('SUMMARY_TIMEOUT', `单次自动摘要等待超过 ${waitMs} 毫秒。`)), waitMs);
+        let result;
+        try {
+          // Await native settlement even after cancellation. Never release its
+          // lock with Promise.race or start a second request over an open bracket.
+          result = await services.compaction.compactRegion(region.start, region.end, agent, AbortSignal.any([signal, timeout.signal]));
+        } catch (error) {
+          signal.throwIfAborted();
+          // Preserve the settled error chain: a timer must not turn a late AUTH,
+          // quota or commit failure into a transient timeout. Only cancellation
+          // caused by our own deadline may bypass the cancellation-code veto.
+          const failure = timeout.signal.aborted ? new TurnGuardError('SUMMARY_TIMEOUT', timeout.signal.reason.message, { cause: error }) : error;
+          if (!isTransientSummaryFailure(failure, timeout.signal.aborted)) throw error;
+          if (!failedAttemptIsClosed(agent.session, firstSeq, nodes, generation)) throw new TurnGuardError('UNCONFIRMED_SUMMARY', '摘要事务未能确认安全结束，已停止自动重试；请检查会话状态。', { cause: error });
+          lastFailure = new TurnGuardError('SUMMARY_FAILED', '自动摘要在限时重试后仍未完成；未摘要的历史已保留。请稍后重试，或检查摘要模型连接。', { cause: failure });
+          if (retries >= config.maxSummaryRetries || Date.now() >= deadline) throw lastFailure;
+          const smaller = { ...selectionConfig, batchModel: Math.max(1, Math.floor(selectionConfig.batchModel / 2)), batchUser: Math.max(1, Math.floor(selectionConfig.batchUser / 2)) };
+          const retryRegion = selectRegion(rowsFor(agent.session), smaller, force);
+          const startPosition = nodes.indexOf(region.start);
+          const endPosition = nodes.indexOf(region.end);
+          const retryStart = retryRegion ? nodes.indexOf(retryRegion.start) : -1;
+          const retryEnd = retryRegion ? nodes.indexOf(retryRegion.end) : -1;
+          if (startPosition < 0 || endPosition < startPosition || retryStart !== startPosition || retryEnd < retryStart || retryEnd >= endPosition) throw lastFailure;
+          retries++;
+          selectionConfig = smaller;
+          logger.warn(`turn guard: transient summary failure; retry ${retries}/${config.maxSummaryRetries} with a smaller native region (${retryRegion.model} model / ${retryRegion.user} user)`);
+          continue;
+        } finally {
+          clearTimeout(timer);
+        }
+        // A current-turn native summarizer can commit a late success despite an
+        // aborted signal. Verify and flush that commit before honoring cancellation.
         const after = countTurns(rowsFor(agent.session));
         if (!result || agent.session.surface.replaceGeneration <= generation || (after.model >= before.model && after.user >= before.user)) throw new TurnGuardError('NO_PROGRESS', '摘要没有减少历史轮数，已停止继续重试。');
         changed = true;
-        if (services.sessions?.flush) await services.sessions.flush(agent.session);
+        batch++;
+        lastFailure = undefined;
+        try {
+          if (services.sessions?.flush) await services.sessions.flush(agent.session);
+        } catch (error) {
+          throw new TurnGuardError('PERSIST_FAILED', '摘要已生成，但保存确认失败；已停止继续请求，请检查存储后重试。', { cause: error });
+        }
         signal.throwIfAborted();
         logger.info(`turn guard: ${before.model} model / ${before.user} user -> ${after.model} model / ${after.user} user; native summary committed`);
         onCompacted({ before, after, recovery: force, summarySeq: result.summarySeq });
@@ -62,7 +140,7 @@ export function createGuardController({ config, rowsFor, servicesFor, logger, on
     } catch (error) {
       signal.throwIfAborted();
       if (error instanceof TurnGuardError) throw error;
-      throw new TurnGuardError('SUMMARY_FAILED', '自动摘要未完成，已保留会话历史。请重试；若持续失败，请检查当前模型是否可用。', { cause: error });
+      throw new TurnGuardError('SUMMARY_FAILED', '自动摘要未完成，已保留会话历史。请重试；若持续失败，请检查摘要模型连接或配置。', { cause: error });
     } finally {
       active.delete(agent);
     }
@@ -81,7 +159,6 @@ export function createGuardController({ config, rowsFor, servicesFor, logger, on
       const decision = await next();
       if (decision.kind !== 'enter' || !targeted) return decision;
       payload.signal.throwIfAborted();
-      // Recheck final admitted messages; preserve every native decision property.
       const pendingUsers = decision.messages.filter(message => message.role === 'user').length + 1;
       if (needsCompaction(countTurns(rowsFor(payload.agent.session)), config, pendingUsers)) await reduce(payload.agent, payload.signal, pendingUsers, false);
       return decision;
