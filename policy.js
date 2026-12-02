@@ -5,12 +5,12 @@ export const DEFAULTS = Object.freeze({
   userTrigger: 16,
   retainModel: 20,
   retainUser: 6,
-  batchModel: 60,
-  batchUser: 10,
+  batchModel: 40,
+  batchUser: 8,
   maxBatches: 8,
   maxRecoveryRetries: 1,
-  summaryTimeoutMs: 60_000,
-  summaryBudgetMs: 120_000,
+  summaryTimeoutMs: 90_000,
+  summaryBudgetMs: 240_000,
   maxSummaryRetries: 1,
 });
 

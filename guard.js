@@ -4,24 +4,59 @@ export class TurnGuardError extends Error {
   constructor(code, message, options) { super(message, options); this.name = 'TurnGuardError'; this.code = code; }
 }
 
-// Only retry explicit transport/time-out/server failures, never authentication,
-// quota, validation, cancellation or failures of the native commit protocol.
+// Retry only known transient failures. Provider error text sometimes carries the HTTP status
+// instead of exposing it as a structured field (for example, "Xingchi API error (503)").
+function failureStatus(error, code, message) {
+  const direct = Number(error.status ?? error.statusCode);
+  if (Number.isInteger(direct) && direct > 0) return direct;
+  const fromCode = /\bHTTP_(\d{3})\b/i.exec(code)?.[1];
+  const fromMessage = /\b(?:HTTP(?:\s+status)?\s*|API error\s*\()\s*(\d{3})\b/i.exec(message)?.[1];
+  return Number(fromCode ?? fromMessage ?? 0);
+}
+
 export function isTransientSummaryFailure(error, ownedTimeout = false) {
   const seen = new Set();
   const descriptions = [];
   for (let current = error; current && typeof current === 'object' && !seen.has(current) && seen.size < 8; current = current.cause) {
     seen.add(current);
-    const status = Number(current.status ?? current.statusCode);
     const code = String(current.code ?? '');
-    if ((status >= 400 && status < 500) || (status >= 500 && ![500, 502, 503, 504].includes(status))) return false;
-    if (/(?:^|_)(?:AUTH(?:ENTICATION|ORIZATION)?|PERMISSION|FORBIDDEN|QUOTA|RATE_LIMIT|INVALID(?:_REQUEST|_API_KEY|_ARGUMENT)?|SCHEMA|TOOL_PAIRING|MAX_TOKENS|PERSIST(?:ENCE)?|COMMIT)(?:_|$)/i.test(code)) return false;
+    const message = String(current.message ?? '');
+    const status = failureStatus(current, code, message);
+    const detail = `${code}\n${message}`;
+    const billingServiceError = /\bbilling[_\s-]*service[_\s-]*error\b/i.test(detail);
+    const temporaryBillingOutage = billingServiceError && status === 503
+      && /temporarily unavailable|please retry later|try again later/i.test(message);
+    if (billingServiceError && !temporaryBillingOutage) return false;
+    if (/\b(?:PAYMENT_REQUIRED|INSUFFICIENT_FUNDS|INSUFFICIENT_BALANCE|ACCOUNT_DISABLED|ACCOUNT_SUSPENDED)\b/i.test(detail)
+      || /insufficient (?:funds|balance)|payment required|(?:account|billing).*(?:quota|balance|suspended|disabled)/i.test(detail)) return false;
+    if (status >= 400 && status < 500) return false;
+    if (status >= 500 && ![500, 502, 503, 504].includes(status)) return false;
+    if (/(?:^|_)(?:AUTH(?:ENTICATION|ORIZATION)?|PERMISSION|FORBIDDEN|QUOTA|RATE_LIMIT|INVALID(?:_REQUEST|_API_KEY|_ARGUMENT)?|SCHEMA|TOOL_PAIRING|MAX_TOKENS|PERSIST(?:ENCE)?|COMMIT|PAYMENT_REQUIRED|INSUFFICIENT_FUNDS|INSUFFICIENT_BALANCE)(?:_|$)/i.test(code)) return false;
     if (!ownedTimeout && (/(?:^|_)(?:ABORT(?:ED)?|CANCEL(?:LED|ED)?)(?:_|$)/i.test(code) || current.name === 'AbortError')) return false;
-    if ([500, 502, 503, 504].includes(status)) descriptions.push('transient-server-error');
-    descriptions.push(code, String(current.message ?? ''));
+    if ([500, 502, 503, 504].includes(status) || temporaryBillingOutage) descriptions.push('transient-server-error');
+    descriptions.push(code, message);
   }
   const text = descriptions.join('\n');
-  if (/\b(?:401|402|403|429)\b|invalid api[-_ ]?key|unauthori[sz]ed|authentication fails|quota.*(?:exceed|exhaust)|rate.?limit/i.test(text)) return false;
-  return /\b(?:SUMMARY_TIMEOUT|TIMEOUT|TRANSPORT|STREAM_CLOSED|SERVER_ERROR|ETIMEDOUT|ECONNRESET|EPIPE|EAI_AGAIN|UND_ERR_CONNECT_TIMEOUT|UND_ERR_SOCKET|UND_ERR_HEADERS_TIMEOUT)\b|stream idle timeout|timed?\s*out|fetch failed|socket hang up|network (?:error|request failed)|transient-server-error|\bHTTP\s*50[0234]\b/i.test(text);
+  if (/\b(?:401|402|403|429)\b|invalid api[-_ ]?key|unauthori[sz]ed|authentication fails|quota.*(?:exceed|exhaust)|rate.?limit|insufficient (?:funds|balance)|payment required/i.test(text)) return false;
+  return /\b(?:SUMMARY_TIMEOUT|TIMEOUT|TRANSPORT|STREAM_CLOSED|SERVER_ERROR|ETIMEDOUT|ECONNRESET|EPIPE|EAI_AGAIN|UND_ERR_CONNECT_TIMEOUT|UND_ERR_SOCKET|UND_ERR_HEADERS_TIMEOUT)\b|stream idle timeout|stream ended before (?:a )?terminal response event|stream closed without (?:a )?terminal response event|unexpected end of (?:the )?response stream|response stream ended without (?:a )?terminal event|timed?\s*out|fetch failed|socket hang up|network (?:error|request failed)|transient-server-error|\bHTTP\s*50[0234]\b|\bAPI error\s*\(\s*50[0234]\b/i.test(text);
+}
+
+function waitForRetry(signal, delayMs) {
+  signal.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const finish = () => {
+      signal.removeEventListener('abort', abort);
+      resolve();
+    };
+    const abort = () => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', abort);
+      reject(signal.reason ?? new Error('Summary retry cancelled'));
+    };
+    const timer = setTimeout(finish, delayMs);
+    signal.addEventListener('abort', abort, { once: true });
+    if (signal.aborted) abort();
+  });
 }
 
 // A rejected promise alone is not rollback proof: native commit appends several
@@ -111,9 +146,14 @@ export function createGuardController({ config, rowsFor, servicesFor, logger, on
           const retryStart = retryRegion ? nodes.indexOf(retryRegion.start) : -1;
           const retryEnd = retryRegion ? nodes.indexOf(retryRegion.end) : -1;
           if (startPosition < 0 || endPosition < startPosition || retryStart !== startPosition || retryEnd < retryStart || retryEnd >= endPosition) throw lastFailure;
+          const remainingBeforeDelay = deadline - Date.now();
+          if (remainingBeforeDelay <= 500) throw lastFailure;
           retries++;
           selectionConfig = smaller;
-          logger.warn(`turn guard: transient summary failure; retry ${retries}/${config.maxSummaryRetries} with a smaller native region (${retryRegion.model} model / ${retryRegion.user} user)`);
+          await waitForRetry(signal, 500);
+          signal.throwIfAborted();
+          if (Date.now() >= deadline) throw lastFailure;
+          logger.warn(`turn guard: transient summary failure; retry ${retries}/${config.maxSummaryRetries} after a 500 ms backoff with a smaller native region (${retryRegion.model} model / ${retryRegion.user} user)`);
           continue;
         } finally {
           clearTimeout(timer);
