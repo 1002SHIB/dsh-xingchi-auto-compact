@@ -7,10 +7,11 @@
         userTrigger: 16
         retainModel: 20
         retainUser: 6
-        batchModel: 40
-        batchUser: 8
+        batchModel: 20
+        batchUser: 4
+        batchChars: 96000
         maxBatches: 8
         maxRecoveryRetries: 1
-        summaryTimeoutMs: 90000
-        summaryBudgetMs: 240000
+        summaryTimeoutMs: 180000
+        summaryBudgetMs: 420000
         maxSummaryRetries: 1

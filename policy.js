@@ -5,12 +5,13 @@ export const DEFAULTS = Object.freeze({
   userTrigger: 16,
   retainModel: 20,
   retainUser: 6,
-  batchModel: 40,
-  batchUser: 8,
+  batchModel: 20,
+  batchUser: 4,
+  batchChars: 96_000,
   maxBatches: 8,
   maxRecoveryRetries: 1,
-  summaryTimeoutMs: 90_000,
-  summaryBudgetMs: 240_000,
+  summaryTimeoutMs: 180_000,
+  summaryBudgetMs: 420_000,
   maxSummaryRetries: 1,
 });
 
@@ -23,8 +24,9 @@ export function resolveSettings(input = {}) {
     const minimum = key === 'maxSummaryRetries' ? 0 : 1;
     if (!Number.isSafeInteger(config[key]) || config[key] < minimum) throw new Error(`${key} must be a ${minimum === 0 ? 'non-negative' : 'positive'} safe integer`);
   }
-  if (config.summaryTimeoutMs < 10 || config.summaryTimeoutMs > 120_000) throw new Error('summaryTimeoutMs must be between 10 and 120000 milliseconds');
-  if (config.summaryBudgetMs < 10 || config.summaryBudgetMs > 300_000) throw new Error('summaryBudgetMs must be between 10 and 300000 milliseconds');
+  if (config.summaryTimeoutMs < 10 || config.summaryTimeoutMs > 300_000) throw new Error('summaryTimeoutMs must be between 10 and 300000 milliseconds');
+  if (config.summaryBudgetMs < 10 || config.summaryBudgetMs > 600_000) throw new Error('summaryBudgetMs must be between 10 and 600000 milliseconds');
+  if (config.batchChars > 1_000_000) throw new Error('batchChars must not exceed 1000000 characters');
   if (config.maxSummaryRetries > 2) throw new Error('maxSummaryRetries must not exceed 2');
   if (config.modelTrigger > 90 || config.userTrigger > 18) throw new Error('Trigger limits must leave room below 100 model replies and the observed 20 user-message limit');
   if (config.retainModel >= config.modelTrigger || config.retainUser + 1 >= config.userTrigger) throw new Error('Retention must be smaller than the trigger');
@@ -115,15 +117,22 @@ export function selectRegion(rows, config, recovery = false) {
   let selectedModel = 0;
   let selectedUser = 0;
   let visible = 0;
+  let chars = 0;
   let candidate = null;
   for (let i = start; i < tail; i++) {
     const row = rows[i];
     selectedModel += Number(row.visible && row.role === 'assistant');
     selectedUser += Number(row.visible && row.role === 'user');
     visible += Number(row.visible);
+    chars += row.visible ? (row.chars ?? 0) : 0;
     if (selectedModel > config.batchModel || selectedUser > config.batchUser) break;
+    // Prefer the last complete prefix inside the content target. If the first
+    // useful balanced unit alone exceeds it, keep that entire unit: splitting a
+    // tool call/result or refusing every future attempt would strand history.
+    if (chars > config.batchChars && candidate) break;
     if (cuts[i + 1] && visible >= 2 && (selectedModel > 0 || selectedUser > 1)) {
-      candidate = { start: rows[start].seq, end: row.seq, model: selectedModel, user: selectedUser };
+      candidate = { start: rows[start].seq, end: row.seq, model: selectedModel, user: selectedUser, chars };
+      if (chars >= config.batchChars) break;
     }
   }
   return candidate;

@@ -81,9 +81,9 @@ export function visibleRows(session, projectedRows) {
   if (ids.size !== projectedRows.length || messages.some(message => !ids.has(message.id))) throw new TurnGuardError('SURFACE_MISMATCH', '会话消息与摘要索引不一致。');
   return projectedRows.map(row => {
     const message = byId.get(row.id);
-    if (!message) return { ...row, visible: false, calls: [], result: null };
+    if (!message) return { ...row, visible: false, chars: 0, calls: [], result: null };
     if (message.role !== row.role) throw new TurnGuardError('SURFACE_MISMATCH', '会话消息角色发生了变化。');
-    return { ...row, visible: true, calls: row.role === 'assistant' ? message.content.filter(block => block.type === 'tool-call').map(block => block.id) : [], result: row.role === 'tool' ? message.toolCallId : null };
+    return { ...row, visible: true, chars: JSON.stringify(message.content).length, calls: row.role === 'assistant' ? message.content.filter(block => block.type === 'tool-call').map(block => block.id) : [], result: row.role === 'tool' ? message.toolCallId : null };
   });
 }
 
@@ -139,21 +139,25 @@ export function createGuardController({ config, rowsFor, servicesFor, logger, on
           if (!failedAttemptIsClosed(agent.session, firstSeq, nodes, generation)) throw new TurnGuardError('UNCONFIRMED_SUMMARY', '摘要事务未能确认安全结束，已停止自动重试；请检查会话状态。', { cause: error });
           lastFailure = new TurnGuardError('SUMMARY_FAILED', '自动摘要在限时重试后仍未完成；未摘要的历史已保留。请稍后重试，或检查摘要模型连接。', { cause: failure });
           if (retries >= config.maxSummaryRetries || Date.now() >= deadline) throw lastFailure;
-          const smaller = { ...selectionConfig, batchModel: Math.max(1, Math.floor(selectionConfig.batchModel / 2)), batchUser: Math.max(1, Math.floor(selectionConfig.batchUser / 2)) };
+          const smaller = { ...selectionConfig, batchModel: Math.max(1, Math.floor(selectionConfig.batchModel / 2)), batchUser: Math.max(1, Math.floor(selectionConfig.batchUser / 2)), batchChars: Math.max(1, Math.floor(selectionConfig.batchChars / 2)) };
           const retryRegion = selectRegion(rowsFor(agent.session), smaller, force);
           const startPosition = nodes.indexOf(region.start);
           const endPosition = nodes.indexOf(region.end);
           const retryStart = retryRegion ? nodes.indexOf(retryRegion.start) : -1;
           const retryEnd = retryRegion ? nodes.indexOf(retryRegion.end) : -1;
-          if (startPosition < 0 || endPosition < startPosition || retryStart !== startPosition || retryEnd < retryStart || retryEnd >= endPosition) throw lastFailure;
+          const shrunk = startPosition >= 0 && endPosition >= startPosition && retryStart === startPosition && retryEnd >= retryStart && retryEnd < endPosition;
+          // A transient connection failure can also affect the smallest complete
+          // unit. The closed failed bracket and unchanged surface checked above
+          // make one bounded retry of that same native region safe.
+          const nextRegion = shrunk ? retryRegion : region;
           const remainingBeforeDelay = deadline - Date.now();
           if (remainingBeforeDelay <= 500) throw lastFailure;
           retries++;
-          selectionConfig = smaller;
+          if (shrunk) selectionConfig = smaller;
           await waitForRetry(signal, 500);
           signal.throwIfAborted();
           if (Date.now() >= deadline) throw lastFailure;
-          logger.warn(`turn guard: transient summary failure; retry ${retries}/${config.maxSummaryRetries} after a 500 ms backoff with a smaller native region (${retryRegion.model} model / ${retryRegion.user} user)`);
+          logger.warn(`turn guard: transient summary failure; retry ${retries}/${config.maxSummaryRetries} after a 500 ms backoff with ${shrunk ? 'a smaller' : 'the same complete'} native region (${nextRegion.model} model / ${nextRegion.user} user / ${nextRegion.chars} content characters)`);
           continue;
         } finally {
           clearTimeout(timer);

@@ -22,10 +22,11 @@ export const Config = z.object({
   retainUser: z.number().step(1).min(1).default(DEFAULTS.retainUser),
   batchModel: z.number().step(1).min(1).max(70).default(DEFAULTS.batchModel),
   batchUser: z.number().step(1).min(1).max(12).default(DEFAULTS.batchUser),
+  batchChars: z.number().step(1).min(1).max(1_000_000).default(DEFAULTS.batchChars),
   maxBatches: z.number().step(1).min(1).max(32).default(DEFAULTS.maxBatches),
   maxRecoveryRetries: z.number().step(1).min(1).max(2).default(DEFAULTS.maxRecoveryRetries),
-  summaryTimeoutMs: z.number().step(1).min(10).max(120_000).default(DEFAULTS.summaryTimeoutMs),
-  summaryBudgetMs: z.number().step(1).min(10).max(300_000).default(DEFAULTS.summaryBudgetMs),
+  summaryTimeoutMs: z.number().step(1).min(10).max(300_000).default(DEFAULTS.summaryTimeoutMs),
+  summaryBudgetMs: z.number().step(1).min(10).max(600_000).default(DEFAULTS.summaryBudgetMs),
   maxSummaryRetries: z.number().step(1).min(0).max(2).default(DEFAULTS.maxSummaryRetries),
 });
 
@@ -109,7 +110,7 @@ export async function apply(ctx, input = {}) {
         const targeted = config.providers.includes(provider);
         const backend = Boolean(servicesFor(invocation.agent).compaction?.compactRegion);
         const status = !targeted ? '当前路由不在适用范围，本会话未启用轮数保护' : !backend ? '原生摘要后端不可用，当前无法执行自动摘要' : '当前会话的自动摘要保护已就绪';
-        return { kind: 'success', text: `Xingchi 自动摘要插件 v1.0.2 已加载；${status}。当前路由：${provider ?? '未选择'}；适用路由：${config.providers.join('、')}；触发阈值：${config.modelTrigger} 次模型回复或 ${config.userTrigger} 条用户角色消息（会提前预留即将加入的上下文）；当前：${counts.model} 次模型回复、${counts.user} 条用户角色消息；单次摘要取消期限：${config.summaryTimeoutMs / 1000} 秒；本次摘要总预算：${config.summaryBudgetMs / 1000} 秒；瞬态摘要重试上限：${config.maxSummaryRetries}（协作式取消，不是硬性墙钟限制）；原生摘要后端：${backend ? '可用' : '不可用'}；本次插件运行已完成 ${summaryCount} 个摘要批次。` };
+        return { kind: 'success', text: `Xingchi 自动摘要插件 v1.0.3 已加载；${status}。当前路由：${provider ?? '未选择'}；适用路由：${config.providers.join('、')}；触发阈值：${config.modelTrigger} 次模型回复或 ${config.userTrigger} 条用户角色消息（会提前预留即将加入的上下文）；当前：${counts.model} 次模型回复、${counts.user} 条用户角色消息；摘要批次目标：最多 ${config.batchModel} 次模型回复、${config.batchUser} 条用户角色消息、${config.batchChars} 个内容字符（完整工具单元可能超出字符目标）；单次摘要取消期限：${config.summaryTimeoutMs / 1000} 秒；本次摘要总预算：${config.summaryBudgetMs / 1000} 秒；瞬态摘要重试上限：${config.maxSummaryRetries}（协作式取消，不是硬性墙钟限制）；原生摘要后端：${backend ? '可用' : '不可用'}；本次插件运行已完成 ${summaryCount} 个摘要批次。` };
       },
     });
   });

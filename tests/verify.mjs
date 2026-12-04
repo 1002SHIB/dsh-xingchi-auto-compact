@@ -25,6 +25,13 @@ function event(role, seq, text, extra = {}) {
   return { seq, type, data: role === 'user' ? msg : { message: msg, ...(role === 'assistant' ? { turn: 1, step: seq, stream: [] } : {}) }, surfaceOp: 'append' };
 }
 function rowsForEvents(events) { return events.reduce(foldSurfaceRows, { rows: [] }).rows; }
+function contentChars(messages) { return messages.reduce((total, msg) => total + JSON.stringify(msg.content).length, 0); }
+function assertToolPairs(messages) {
+  const calls = messages.filter(msg => msg.role === 'assistant').flatMap(msg => msg.content.filter(block => block.type === 'tool-call').map(block => block.id));
+  const results = messages.filter(msg => msg.role === 'tool').map(msg => msg.toolCallId);
+  assert.equal(new Set(calls).size, calls.length);
+  assert.deepEqual(calls.sort(), results.sort());
+}
 function synthetic(modelCount, userEvery = 0, tools = false) {
   const events = [event('system', 0, null), event('user', 1)];
   let seq = 2;
@@ -40,7 +47,7 @@ function synthetic(modelCount, userEvery = 0, tools = false) {
   events.push(event('user', seq++));
   return rowsForEvents(events);
 }
-function setupNative(modelCount, { userEvery = 20, tools = true, failSummary = false, mutate = false, tiny = false, delayed = false, config = cfg, summarizeHook, flushHook } = {}) {
+function setupNative(modelCount, { userEvery = 20, tools = true, toolText, failSummary = false, mutate = false, tiny = false, delayed = false, config = cfg, summarizeHook, flushHook } = {}) {
   const session = Session.create(randomUUID());
   const appendMessage = msg => session.append(msg.role === 'tool' ? 'tool/result' : `${msg.role}/message`, msg.role === 'user' ? msg : { message: msg, ...(msg.role === 'assistant' ? { turn: 1, step: 1, stream: [] } : {}) }, { surfaceOp: 'append' });
   appendMessage(message('system', null));
@@ -52,7 +59,7 @@ function setupNative(modelCount, { userEvery = 20, tools = true, failSummary = f
     const a = message('assistant', tiny ? '好' : undefined);
     if (tools) a.content.push({ type: 'tool-call', id: `k-${i}`, name: 'read', arguments: '{}' });
     appendMessage(a);
-    if (tools) appendMessage(message('tool', undefined, { toolCallId: `k-${i}` }));
+    if (tools) appendMessage(message('tool', toolText, { toolCallId: `k-${i}` }));
   }
   appendMessage(message('user', tiny ? '继续' : undefined));
   const readRows = () => visibleRows(session, rowsForEvents(session.snapshotEvents()));
@@ -96,7 +103,9 @@ function setupNative(modelCount, { userEvery = 20, tools = true, failSummary = f
 
 test('defaults leave headroom and reject unsafe or unknown settings', () => {
   assert.equal(cfg.modelTrigger, 80);
-  assert.equal(cfg.batchUser, 10);
+  assert.equal(cfg.batchModel, 20);
+  assert.equal(cfg.batchUser, 4);
+  assert.equal(cfg.batchChars, 96_000);
   for (const input of [{ modelTrigger: 100 }, { batchModel: 100 }, { retainModel: 90 }, { maxBatches: 100 }, { providers: [] }, { typo: true }]) assert.throws(() => resolveSettings(input));
   assert.equal(needsCompaction({ model: 79, user: 1 }, cfg), false);
   assert.equal(needsCompaction({ model: 80, user: 1 }, cfg), true);
@@ -117,12 +126,45 @@ test('region keeps the protected head and complete tool units inside bounded chu
   const start = rows.findIndex(r => r.seq === region.start);
   const end = rows.findIndex(r => r.seq === region.end);
   assert.equal(start, 1);
-  assert.ok(region.model <= 60 && region.user <= 10);
+  assert.ok(region.model <= 20 && region.user <= 4);
   const selected = rows.slice(start, end + 1);
   assert.ok(['tool', 'user', 'developer'].includes(selected.at(-1).role));
   assert.deepEqual(selected.flatMap(r => r.calls).sort(), selected.filter(r => r.role === 'tool').map(r => r.result).sort());
   assert.equal(rows.at(-1).role, 'user');
   assert.ok(end < rows.length - 1);
+});
+
+test('visible rows price serialized content without adding transcript text to the projection', () => {
+  const toolText = '工具结果 "quoted" \\ path\n'.repeat(50);
+  const env = setupNative(2, { toolText });
+  const projected = rowsForEvents(env.session.snapshotEvents());
+  const messages = new Map(env.session.deriveMessages().map(msg => [msg.id, msg]));
+  for (const row of visibleRows(env.session, projected)) {
+    const msg = messages.get(row.id);
+    assert.equal(row.chars, msg ? JSON.stringify(msg.content).length : 0);
+  }
+  assert.ok(projected.every(row => !Object.hasOwn(row, 'chars') && !Object.hasOwn(row, 'text') && !Object.hasOwn(row, 'content')));
+  const tool = env.readRows().find(row => row.role === 'tool');
+  assert.ok(tool.chars > toolText.length, 'serialized escaping and block structure contribute to the budget');
+});
+
+test('large tool results reduce the selected region while preserving complete call/result groups', () => {
+  const env = setupNative(80, { toolText: '工具输出'.repeat(6000) });
+  const rows = env.readRows();
+  const region = selectRegion(rows, cfg);
+  const wider = selectRegion(rows, resolveSettings({ batchChars: 1_000_000 }));
+  assert.ok(region && wider);
+  assert.ok(region.model > 0 && region.model < wider.model);
+  assert.ok(region.chars <= cfg.batchChars);
+  const start = rows.findIndex(row => row.seq === region.start);
+  const end = rows.findIndex(row => row.seq === region.end);
+  const selectedIds = new Set(rows.slice(start, end + 1).map(row => row.id));
+  const messages = env.session.deriveMessages().filter(msg => selectedIds.has(msg.id));
+  assert.equal(region.chars, contentChars(messages));
+  assert.equal(messages.at(-1).role, 'tool');
+  assertToolPairs(messages);
+  assert.ok(end < rows.length - 1);
+  assert.equal(env.calls.length, 0);
 });
 
 test('projection replacements preserve positional order with non-monotone seqs and ignore log-only events', () => {
@@ -150,8 +192,9 @@ test('native long backlog compacts in bounded batches, flushes, preserves tools 
   assert.equal(await env.controller.preStep(env.payload, async () => decision), decision);
   assert.ok(env.calls.length >= 2);
   for (const messages of env.calls) {
-    assert.ok(messages.filter(m => m.role === 'assistant').length <= 60);
-    assert.ok(messages.filter(m => m.role === 'user').length + 1 <= 11);
+    assert.ok(messages.filter(m => m.role === 'assistant').length <= 20);
+    assert.ok(messages.filter(m => m.role === 'user').length + 1 <= 5);
+    assert.ok(contentChars(messages) <= 96_000);
   }
   const after = countTurns(env.readRows());
   assert.ok(after.model < 80 && after.user + 1 < 16);
@@ -277,9 +320,9 @@ test('actual Cordis activation registers truthful status, attaches agents and cl
   assert.equal(commands.length, 1);
   const status = await commands[0].handler({ agent: env.agent });
   assert.match(status.text, /自动摘要保护已就绪/);
-  assert.match(status.text, /v1\.0\.1/);
-  assert.match(status.text, /单次摘要取消期限：60 秒/);
-  assert.match(status.text, /本次摘要总预算：120 秒/);
+  assert.match(status.text, /v1\.0\.3/);
+  assert.match(status.text, /单次摘要取消期限：180 秒/);
+  assert.match(status.text, /本次摘要总预算：420 秒/);
   assert.match(status.text, /瞬态摘要重试上限：1/);
   env.agent.model.current = () => ({ provider: 'other', model: 'test' });
   assert.match((await commands[0].handler({ agent: env.agent })).text, /本会话未启用轮数保护/);
@@ -293,7 +336,7 @@ test('manifest, localized resources, host schema and icon are complete without i
   const root = fileURLToPath(new URL('../', import.meta.url));
   const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
   assert.equal(manifest.engines.dsh, '0.2.2-rc.5');
-  assert.equal(manifest.version, '1.0.1');
+  assert.equal(manifest.version, '1.0.3');
   assert.equal(manifest.scripts, undefined);
   for (const file of ['index.js', 'guard.js', 'policy.js', 'cordis.patch.yml', 'README.md', 'locale/en.json', 'locale/zh.json', 'icon.svg']) assert.ok(existsSync(join(root, file)));
   for (const lang of ['en', 'zh']) {
@@ -330,13 +373,21 @@ function assertClosedCompactions(session, expected) {
   for (const start of starts) assert.equal(ends.filter(end => end.data.compactionId === start.data.compactionId).length, 1);
 }
 
-test('summary deadline settings are bounded and zero disables transient retries', () => {
-  assert.equal(cfg.summaryTimeoutMs, 60_000);
-  assert.equal(cfg.summaryBudgetMs, 120_000);
+test('summary deadline and character settings are bounded and zero disables transient retries', () => {
+  assert.equal(cfg.summaryTimeoutMs, 180_000);
+  assert.equal(cfg.summaryBudgetMs, 420_000);
   assert.equal(cfg.maxSummaryRetries, 1);
   assert.equal(resolveSettings({ maxSummaryRetries: 0 }).maxSummaryRetries, 0);
   assert.equal(resolveSettings({ summaryTimeoutMs: 10, summaryBudgetMs: 10, maxSummaryRetries: 2 }).summaryBudgetMs, 10);
-  for (const input of [{ maxSummaryRetries: -1 }, { maxSummaryRetries: 3 }, { maxSummaryRetries: 0.5 }, { summaryTimeoutMs: 9 }, { summaryTimeoutMs: 120_001 }, { summaryBudgetMs: 9 }, { summaryBudgetMs: 300_001 }, { summaryBudgetMs: Infinity }]) assert.throws(() => resolveSettings(input));
+  assert.equal(resolveSettings({ summaryTimeoutMs: 300_000, summaryBudgetMs: 600_000 }).summaryTimeoutMs, 300_000);
+  assert.equal(resolveSettings({ batchChars: 1 }).batchChars, 1);
+  assert.equal(resolveSettings({ batchChars: 1_000_000 }).batchChars, 1_000_000);
+  for (const input of [
+    { maxSummaryRetries: -1 }, { maxSummaryRetries: 3 }, { maxSummaryRetries: 0.5 },
+    { summaryTimeoutMs: 9 }, { summaryTimeoutMs: 300_001 },
+    { summaryBudgetMs: 9 }, { summaryBudgetMs: 600_001 }, { summaryBudgetMs: Infinity },
+    { batchChars: 0 }, { batchChars: -1 }, { batchChars: 1.5 }, { batchChars: 1_000_001 }, { batchChars: Infinity },
+  ]) assert.throws(() => resolveSettings(input));
 });
 
 test('transient summary classification preserves hard terminal codes ahead of timeout causes', () => {
@@ -353,7 +404,7 @@ test('transient summary classification preserves hard terminal codes ahead of ti
 });
 
 test('known pi-ai idle timeout retries once using a strictly smaller balanced native range', async () => {
-  const env = setupNative(90, { summarizeHook: ({ attempt }) => { if (attempt === 1) throw transientTimeout(); } });
+  const env = setupNative(80, { summarizeHook: ({ attempt }) => { if (attempt === 1) throw transientTimeout(); } });
   const decision = { kind: 'enter', messages: [], startsRequestSeries: true };
   let delegated = 0;
   assert.equal(await env.controller.preStep(env.payload, async () => { delegated++; return decision; }), decision);
@@ -369,6 +420,106 @@ test('known pi-ai idle timeout retries once using a strictly smaller balanced na
   }
   assert.equal(env.flushes(), 1);
   assertClosedCompactions(env.session, 2);
+});
+
+test('a transient failure halves the character target when turn limits alone would select the same input', async () => {
+  const config = resolveSettings({ batchModel: 40, batchUser: 8, batchChars: 15_000 });
+  const env = setupNative(80, {
+    config,
+    toolText: '工具内容'.repeat(500),
+    summarizeHook: ({ attempt }) => { if (attempt === 1) throw transientTimeout(); },
+  });
+  const decision = { kind: 'enter', messages: [] };
+  assert.equal(await env.controller.preStep(env.payload, async () => decision), decision);
+  assert.equal(env.calls.length, 2);
+  const first = env.calls[0];
+  const second = env.calls[1];
+  assert.ok(first.filter(msg => msg.role === 'assistant').length < config.batchModel / 2);
+  assert.ok(first.filter(msg => msg.role === 'user').length < config.batchUser / 2);
+  assert.ok(contentChars(first) <= config.batchChars);
+  assert.ok(contentChars(second) <= config.batchChars / 2);
+  assert.ok(contentChars(second) < contentChars(first));
+  for (const messages of env.calls) assertToolPairs(messages);
+  assert.equal(env.flushes(), 1);
+  assertClosedCompactions(env.session, 2);
+});
+
+test('an oversized first complete tool unit retries once without splitting or deleting history', async () => {
+  const config = resolveSettings({ batchChars: 1000 });
+  const env = setupNative(80, {
+    config,
+    toolText: '大'.repeat(12_000),
+    summarizeHook: () => { throw transientTimeout(); },
+  });
+  const before = env.session.deriveMessages();
+  const region = selectRegion(env.readRows(), config);
+  assert.ok(region && region.chars > config.batchChars);
+  assert.equal(region.model, 1);
+  let delegated = 0;
+  await assert.rejects(env.controller.preStep(env.payload, async () => { delegated++; return { kind: 'enter', messages: [] }; }), error => error.code === 'SUMMARY_FAILED');
+  assert.equal(env.calls.length, 2);
+  assert.deepEqual(env.calls[1], env.calls[0]);
+  assert.ok(contentChars(env.calls[0]) > config.batchChars);
+  for (const messages of env.calls) assertToolPairs(messages);
+  assert.equal(delegated, 0);
+  assert.equal(env.flushes(), 0);
+  assert.deepEqual(env.session.deriveMessages(), before);
+  assert.equal(env.session.surface.replaceGeneration, 0);
+  assert.equal(env.session.snapshotEvents().filter(event => event.type === 'compaction/summary').length, 0);
+  assertClosedCompactions(env.session, 2);
+});
+
+test('a minimum complete region may retry unchanged after a closed transient failure and then commit', async () => {
+  const config = resolveSettings({ batchChars: 1 });
+  let before;
+  const env = setupNative(80, {
+    config,
+    summarizeHook: ({ attempt, session }) => {
+      if (attempt === 1) throw transientTimeout();
+      assert.deepEqual(session.deriveMessages(), before);
+      assert.equal(session.surface.replaceGeneration, 0);
+      const ends = session.snapshotEvents().filter(event => event.type === 'compaction/end');
+      assert.equal(ends.length, 1);
+      assert.ok(ends[0].data.error);
+    },
+  });
+  before = env.session.deriveMessages();
+  const decision = { kind: 'enter', messages: [] };
+  let delegated = 0;
+  assert.equal(await env.controller.preStep(env.payload, async () => { delegated++; return decision; }), decision);
+  assert.equal(env.calls.length, 2);
+  assert.deepEqual(env.calls[1], env.calls[0]);
+  for (const messages of env.calls) assertToolPairs(messages);
+  assert.equal(delegated, 1);
+  assert.equal(env.flushes(), 1);
+  assert.equal(env.session.snapshotEvents().filter(event => event.type === 'compaction/summary').length, 1);
+  assert.ok(countTurns(env.readRows()).model < 80);
+  assertClosedCompactions(env.session, 2);
+});
+
+test('parent cancellation during same-region retry backoff cannot open another transaction', async () => {
+  const abort = new AbortController();
+  const reason = new Error('stop during same-region backoff');
+  let abortTimer;
+  const env = setupNative(80, {
+    config: resolveSettings({ batchChars: 1 }),
+    summarizeHook: () => {
+      abortTimer = setTimeout(() => abort.abort(reason), 10);
+      throw transientTimeout();
+    },
+  });
+  const before = env.session.deriveMessages();
+  let delegated = 0;
+  try {
+    await assert.rejects(env.controller.preStep({ ...env.payload, signal: abort.signal }, async () => { delegated++; return { kind: 'enter', messages: [] }; }), error => error === reason);
+  } finally {
+    clearTimeout(abortTimer);
+  }
+  assert.equal(env.calls.length, 1);
+  assert.equal(delegated, 0);
+  assert.equal(env.flushes(), 0);
+  assert.deepEqual(env.session.deriveMessages(), before);
+  assertClosedCompactions(env.session, 1);
 });
 
 test('persistent transient summaries exhaust the shared retry allowance without advancing the task', async () => {
@@ -442,7 +593,7 @@ test('summary retries stay globally bounded across successful backlog batches', 
 });
 
 test('the overall cooperative budget prevents another native attempt after expiry', async () => {
-  const env = setupNative(90, { config: resolveSettings({ summaryTimeoutMs: 100, summaryBudgetMs: 20, maxSummaryRetries: 2 }), summarizeHook: ({ signal }) => waitForAbort(signal) });
+  const env = setupNative(90, { config: resolveSettings({ batchChars: 1, summaryTimeoutMs: 100, summaryBudgetMs: 20, maxSummaryRetries: 2 }), summarizeHook: ({ signal }) => waitForAbort(signal) });
   await assert.rejects(env.controller.preStep(env.payload, async () => ({ kind: 'enter', messages: [] })));
   assert.equal(env.calls.length, 1);
   assertClosedCompactions(env.session, 1);
@@ -522,7 +673,7 @@ test('late successful native settlement remains serialized after the cooperative
 });
 
 test('owned deadline cancellation can retry SDK abort errors after native settlement', async () => {
-  const env = setupNative(90, {
+  const env = setupNative(80, {
     config: resolveSettings({ summaryTimeoutMs: 20, summaryBudgetMs: 1000 }),
     summarizeHook: ({ signal, attempt }) => {
       if (attempt !== 1) return;
