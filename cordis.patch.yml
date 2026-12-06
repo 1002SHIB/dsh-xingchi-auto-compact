@@ -2,7 +2,7 @@
     - id: local-xingchi-auto-compact
       name: '@local/dsh-xingchi-auto-compact'
       config:
-        providers: ['xingchi']
+        providers: ['*']
         modelTrigger: 80
         userTrigger: 16
         retainModel: 20

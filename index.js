@@ -1,8 +1,9 @@
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { countTurns, DEFAULTS, foldSurfaceRows, resolveSettings, routeFor } from './policy.js';
+import { countTurns, DEFAULTS, foldSurfaceRows, matchesProvider, resolveSettings, routeFor } from './policy.js';
 import { createGuardController, visibleRows } from './guard.js';
+import { createCheckpointBackend } from './checkpoint.js';
 
 // Resolve shipped libraries from the running installation. Do not download,
 // duplicate or vendor Cordis/DSH, or rely on another installation on PATH.
@@ -12,6 +13,15 @@ if (!installationAnchor) throw new Error('Cannot locate the current DSH runtime 
 const hostRequire = createRequire(pathToFileURL(join(installationAnchor, 'package.json')));
 const { default: z } = await import(pathToFileURL(hostRequire.resolve('@deepseek-ai/schemastery')).href);
 const { z: stateZ } = hostRequire('zod');
+const checkpointRuntime = {
+  ...await import(pathToFileURL(hostRequire.resolve('@deepseek-ai/dsh-compaction-basic')).href),
+  ...await import(pathToFileURL(hostRequire.resolve('@deepseek-ai/dsh-llm')).href),
+  ...await import(pathToFileURL(hostRequire.resolve('@deepseek-ai/dsh-llm-pi-ai')).href),
+  ...await import(pathToFileURL(hostRequire.resolve('@deepseek-ai/dsh-launch-environment')).href),
+  ...await import(new URL('../../../@earendil-works/pi-ai/dist/api/openai-responses.lazy.js', pathToFileURL(hostRequire.resolve('@deepseek-ai/dsh-llm-pi-ai'))).href),
+  ...await import(new URL('../../../@earendil-works/pi-ai/dist/providers/all.js', pathToFileURL(hostRequire.resolve('@deepseek-ai/dsh-llm-pi-ai'))).href),
+};
+checkpointRuntime.LlmRuntime = (await import(pathToFileURL(hostRequire.resolve('@deepseek-ai/dsh-llm')).href)).default;
 export const name = 'xingchi-auto-compact';
 export const inject = ['agents', 'sessionProjections'];
 export const Config = z.object({
@@ -28,6 +38,7 @@ export const Config = z.object({
   summaryTimeoutMs: z.number().step(1).min(10).max(300_000).default(DEFAULTS.summaryTimeoutMs),
   summaryBudgetMs: z.number().step(1).min(10).max(600_000).default(DEFAULTS.summaryBudgetMs),
   maxSummaryRetries: z.number().step(1).min(0).max(2).default(DEFAULTS.maxSummaryRetries),
+  summaryMaxTokens: z.number().step(1).min(1024).max(16384).default(DEFAULTS.summaryMaxTokens),
 });
 
 export function makeProjection() {
@@ -50,10 +61,22 @@ export async function apply(ctx, input = {}) {
   const attachments = new Map();
   const active = new Set();
   let summaryCount = 0;
-  const servicesFor = agent => ({
-    compaction: ctx.get('agentPresets')?.serviceFor(agent, 'compaction') ?? agent.ctx.get('compaction'),
-    sessions: agent.ctx.get('sessions') ?? ctx.get('sessions'),
-  });
+  const checkpointBackends = new Map();
+  const servicesFor = async agent => {
+    const native = ctx.get('agentPresets')?.serviceFor(agent, 'compaction') ?? agent.ctx.get('compaction');
+    const sessions = agent.ctx.get('sessions') ?? ctx.get('sessions');
+    // Custom backends retain their own summarization semantics. Only specialize
+    // the installed Basic backend through its documented subclass hook.
+    if (!(native instanceof checkpointRuntime.BasicCompactionEngine) || !native.ctx?.isolate) return { compaction: native, sessions };
+    let pending = checkpointBackends.get(native);
+    if (!pending) {
+      pending = createCheckpointBackend(native, config, checkpointRuntime);
+      checkpointBackends.set(native, pending);
+      void pending.catch(() => { if (checkpointBackends.get(native) === pending) checkpointBackends.delete(native); });
+    }
+    const backend = await pending;
+    return { compaction: backend.engine, sessions };
+  };
   const controller = createGuardController({
     config,
     rowsFor: session => visibleRows(session, projection.stateOf(session).rows),
@@ -86,6 +109,11 @@ export async function apply(ctx, input = {}) {
     attachments.clear();
     await Promise.allSettled(cleanups);
     await Promise.allSettled([...active]);
+    await Promise.allSettled([...checkpointBackends.values()].map(async pending => {
+      const backend = await pending;
+      await backend.dispose();
+    }));
+    checkpointBackends.clear();
   }, 'xingchi turn guard lifecycle');
   ctx.on('agent/created', ({ agent }) => { attach(agent); });
   ctx.on('agent/disposed', ({ agent }) => {
@@ -102,17 +130,23 @@ export async function apply(ctx, input = {}) {
     commandCtx.commands.register({
       definitionId: '@local/dsh-xingchi-auto-compact/status',
       name: 'turnguard',
-      description: '查看 Xingchi 自动摘要保护状态',
+      description: '查看多路由自动摘要保护状态',
       handler: async invocation => {
         const rows = visibleRows(invocation.agent.session, projection.stateOf(invocation.agent.session).rows);
         const counts = countTurns(rows);
         const provider = routeFor(invocation.agent);
-        const targeted = config.providers.includes(provider);
-        const backend = Boolean(servicesFor(invocation.agent).compaction?.compactRegion);
-        const status = !targeted ? '当前路由不在适用范围，本会话未启用轮数保护' : !backend ? '原生摘要后端不可用，当前无法执行自动摘要' : '当前会话的自动摘要保护已就绪';
-        return { kind: 'success', text: `Xingchi 自动摘要插件 v1.0.3 已加载；${status}。当前路由：${provider ?? '未选择'}；适用路由：${config.providers.join('、')}；触发阈值：${config.modelTrigger} 次模型回复或 ${config.userTrigger} 条用户角色消息（会提前预留即将加入的上下文）；当前：${counts.model} 次模型回复、${counts.user} 条用户角色消息；摘要批次目标：最多 ${config.batchModel} 次模型回复、${config.batchUser} 条用户角色消息、${config.batchChars} 个内容字符（完整工具单元可能超出字符目标）；单次摘要取消期限：${config.summaryTimeoutMs / 1000} 秒；本次摘要总预算：${config.summaryBudgetMs / 1000} 秒；瞬态摘要重试上限：${config.maxSummaryRetries}（协作式取消，不是硬性墙钟限制）；原生摘要后端：${backend ? '可用' : '不可用'}；本次插件运行已完成 ${summaryCount} 个摘要批次。` };
+        const targeted = matchesProvider(config, provider);
+        let backend = false;
+        let backendFailed = false;
+        try {
+          backend = Boolean((await servicesFor(invocation.agent)).compaction?.compactRegion);
+        } catch {
+          backendFailed = true;
+        }
+        const status = !targeted ? '当前路由不在适用范围，本会话未启用轮数保护' : backendFailed ? '摘要后端初始化失败，请检查摘要模型配置与插件日志后重试' : !backend ? '原生摘要后端不可用，当前无法执行自动摘要' : '当前会话的自动摘要保护已就绪';
+        return { kind: 'success', text: `多路由自动摘要插件 v1.0.6 已加载；${status}。当前路由：${provider ?? '未选择'}；适用路由：${(config.providers.includes('*') ? '所有已选择路由（*）' : config.providers.join('、'))}；触发阈值：${config.modelTrigger} 次模型回复或 ${config.userTrigger} 条用户角色消息（会提前预留即将加入的上下文）；当前：${counts.model} 次模型回复、${counts.user} 条用户角色消息；摘要批次目标：最多 ${config.batchModel} 次模型回复、${config.batchUser} 条用户角色消息、${config.batchChars} 个内容字符（完整工具单元可能超出字符目标）；单次摘要取消期限：${config.summaryTimeoutMs / 1000} 秒；本次摘要总预算：${config.summaryBudgetMs / 1000} 秒；瞬态摘要重试上限：${config.maxSummaryRetries}（协作式取消，不是硬性墙钟限制）；原生摘要后端：${backend ? '可用' : '不可用'}；本次插件运行已完成 ${summaryCount} 个摘要批次。` };
       },
     });
   });
-  ctx.logger.info(`Xingchi turn guard active: providers=${config.providers.join(',')} modelTrigger=${config.modelTrigger} userTrigger=${config.userTrigger} attached=${attachments.size}`);
+  ctx.logger.info(`Xingchi turn guard v1.0.6 active: providers=${config.providers.join(',')} modelTrigger=${config.modelTrigger} userTrigger=${config.userTrigger} attached=${attachments.size}`);
 }

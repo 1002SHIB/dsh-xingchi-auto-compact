@@ -1,6 +1,6 @@
 // Pure, replayable turn accounting and bounded region selection. No transcript text is retained.
 export const DEFAULTS = Object.freeze({
-  providers: ['xingchi'],
+  providers: ['*'],
   modelTrigger: 80,
   userTrigger: 16,
   retainModel: 20,
@@ -13,6 +13,7 @@ export const DEFAULTS = Object.freeze({
   summaryTimeoutMs: 180_000,
   summaryBudgetMs: 420_000,
   maxSummaryRetries: 1,
+  summaryMaxTokens: 8192,
 });
 
 export function resolveSettings(input = {}) {
@@ -27,12 +28,18 @@ export function resolveSettings(input = {}) {
   if (config.summaryTimeoutMs < 10 || config.summaryTimeoutMs > 300_000) throw new Error('summaryTimeoutMs must be between 10 and 300000 milliseconds');
   if (config.summaryBudgetMs < 10 || config.summaryBudgetMs > 600_000) throw new Error('summaryBudgetMs must be between 10 and 600000 milliseconds');
   if (config.batchChars > 1_000_000) throw new Error('batchChars must not exceed 1000000 characters');
+  if (config.summaryMaxTokens < 1024 || config.summaryMaxTokens > 16384) throw new Error('summaryMaxTokens must be between 1024 and 16384 tokens');
   if (config.maxSummaryRetries > 2) throw new Error('maxSummaryRetries must not exceed 2');
   if (config.modelTrigger > 90 || config.userTrigger > 18) throw new Error('Trigger limits must leave room below 100 model replies and the observed 20 user-message limit');
   if (config.retainModel >= config.modelTrigger || config.retainUser + 1 >= config.userTrigger) throw new Error('Retention must be smaller than the trigger');
   if (config.batchModel > 70 || config.batchUser > 12) throw new Error('Summary batches must stay below 71 model replies and 14 user messages');
   if (config.maxBatches > 32 || config.maxRecoveryRetries > 2) throw new Error('Compaction and retry budgets must remain bounded');
   return Object.freeze(config);
+}
+
+export function matchesProvider(config, provider) {
+  return typeof provider === 'string' && provider.trim().length > 0
+    && (config.providers.includes('*') || config.providers.includes(provider));
 }
 
 export function countTurns(rows) {
@@ -139,9 +146,18 @@ export function selectRegion(rows, config, recovery = false) {
 }
 
 export function isTurnLimitFailure(failure) {
-  if (!failure || typeof failure !== 'object') return false;
+  // Inspect only known error wrappers, with a fixed node budget and cycle protection.
   // Match only the specific upstream marker, never a generic 400, quota or token limit.
-  return [failure.code, failure.message].some(value => typeof value === 'string' && /\bsession_turn_limit_exceeded\b/i.test(value));
+  const pending = [failure];
+  const seen = new Set();
+  for (let index = 0; index < pending.length && seen.size < 16; index++) {
+    const current = pending[index];
+    if (!current || typeof current !== 'object' || seen.has(current)) continue;
+    seen.add(current);
+    if ([current.code, current.message].some(value => typeof value === 'string' && /\bsession_turn_limit_exceeded\b/i.test(value))) return true;
+    pending.push(current.cause, current.error);
+  }
+  return false;
 }
 
 export function routeFor(agent, selection) {

@@ -5,14 +5,16 @@ import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { readFileSync, existsSync } from 'node:fs';
-import { countTurns, DEFAULTS, foldSurfaceRows, isTurnLimitFailure, needsCompaction, resolveSettings, selectRegion } from '../policy.js';
+import { countTurns, DEFAULTS, foldSurfaceRows, isTurnLimitFailure, matchesProvider, needsCompaction, resolveSettings, selectRegion } from '../policy.js';
 import { createGuardController, isTransientSummaryFailure, visibleRows } from '../guard.js';
+import { summarizeCheckpoint } from '../checkpoint.js';
 import { makeProjection, apply } from '../index.js';
 const hostRequire = createRequire(pathToFileURL(join(process.env.DSH_INSTALL_DIR, 'package.json')));
 const hostImport = name => import(pathToFileURL(hostRequire.resolve(name)).href);
 const { Session } = await hostImport('@deepseek-ai/dsh-session');
 const { BasicCompactionEngine } = await hostImport('@deepseek-ai/dsh-compaction-basic');
 const { Context } = await hostImport('@deepseek-ai/cordis');
+await import('./responses.mjs');
 const cfg = resolveSettings();
 const log = { info() {}, warn() {} };
 let nextId = 0;
@@ -179,9 +181,38 @@ test('projection replacements preserve positional order with non-monotone seqs a
   assert.throws(() => foldSurfaceRows(state, { ...replacement, seq: 101, surfaceOp: { op: 'replace', startSeq: 1, endSeq: 2 } }));
 });
 
+test('providers default to wildcard with exact opt-in allowlists and no missing routes', () => {
+  assert.deepEqual(DEFAULTS.providers, ['*']);
+  assert.deepEqual(cfg.providers, ['*']);
+  const allowlist = resolveSettings({ providers: ['xingchi', 'omniai'] });
+  for (const provider of ['xingchi', 'omniai', 'arbitrary-provider']) assert.equal(matchesProvider(cfg, provider), true);
+  for (const provider of ['xingchi', 'omniai']) assert.equal(matchesProvider(allowlist, provider), true);
+  for (const provider of ['other', 'OMNIAI', 'omniai-extra', ' omniai']) assert.equal(matchesProvider(allowlist, provider), false);
+  for (const provider of [undefined, null, '', '   ', 42]) {
+    assert.equal(matchesProvider(cfg, provider), false);
+    assert.equal(matchesProvider(allowlist, provider), false);
+  }
+});
+
+const omniaiTurnLimit = () => new Error('omniai API error (400): {"code":"session_turn_limit_exceeded","message":"当前会话模型已回复 100 轮，达到上限。Codex 请输入 /compact 压缩上下文后继续，或输入 /new 新开会话；其他客户端请新建对话。This conversation has reached 100 model turns. Run /compact to continue with a summarized context, or /new to start a new session.","type":"invalid_request_error"}');
+
 test('failure match requires exact upstream marker rather than generic errors', () => {
   assert.ok(isTurnLimitFailure({ message: 'API 400 {"code":"session_turn_limit_exceeded"}' }));
-  for (const failure of [{ code: 'RATE_LIMIT', status: 429 }, { status: 400, message: 'bad request' }, { code: 'CONTEXT_WINDOW_EXCEEDED' }, { message: 'not_session_turn_limit_exceeded_x' }]) assert.equal(isTurnLimitFailure(failure), false);
+  assert.ok(isTurnLimitFailure(omniaiTurnLimit()));
+  for (const failure of [undefined, null, {}, { code: 'RATE_LIMIT', status: 429 }, { status: 400, message: 'bad request' }, { code: 'QUOTA_EXCEEDED' }, { code: 'CONTEXT_WINDOW_EXCEEDED' }, { message: 'not_session_turn_limit_exceeded_x' }]) assert.equal(isTurnLimitFailure(failure), false);
+});
+
+test('turn-limit detection traverses bounded cause/error wrappers safely through cycles', () => {
+  const cycle = new Error('wrapper');
+  cycle.cause = cycle;
+  cycle.error = { cause: cycle };
+  assert.equal(isTurnLimitFailure(cycle), false);
+  cycle.error.error = omniaiTurnLimit();
+  assert.equal(isTurnLimitFailure(cycle), true);
+  assert.equal(isTurnLimitFailure({ cause: { error: { code: 'session_turn_limit_exceeded' } } }), true);
+  let deep = omniaiTurnLimit();
+  for (let i = 0; i < 16; i++) deep = { cause: deep };
+  assert.equal(isTurnLimitFailure(deep), false, 'node budget bounds traversal');
 });
 
 test('native long backlog compacts in bounded batches, flushes, preserves tools and replays identically', async () => {
@@ -242,8 +273,72 @@ test('specific upstream error gets one retry only after committed native reducti
   assert.equal(env.flushes(), 1);
 });
 
-test('different route and ordinary 400 do not mutate or request a summary', async () => {
+test('wildcard guard compacts arbitrary routes and recovers omniai only after persistence', async () => {
+  for (const provider of ['omniai', 'arbitrary-provider']) {
+    const preventive = setupNative(80);
+    const decision = { kind: 'enter', messages: [] };
+    assert.equal(await preventive.controller.preStep({ ...preventive.payload, modelSelection: { provider } }, async () => decision), decision);
+    assert.equal(preventive.calls.length, 1);
+
+    const persisted = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const env = setupNative(45, { flushHook: async () => { persisted.resolve(); await release.promise; } });
+    const payload = { ...env.payload, provider, failure: { cause: omniaiTurnLimit() } };
+    let settled = false;
+    let delegated = 0;
+    const next = async () => { delegated++; };
+    const pending = env.controller.requestError(payload, next);
+    void pending.then(() => { settled = true; });
+    await persisted.promise;
+    assert.equal(settled, false, 'retry cannot escape before flush settles');
+    assert.equal(env.calls.length, 1);
+    release.resolve();
+    assert.deepEqual(await pending, { kind: 'retry' });
+    assert.equal(env.flushes(), 1);
+    assert.equal(delegated, 0);
+    assert.equal(await env.controller.requestError(payload, next), undefined);
+    assert.equal(delegated, 1);
+    assert.equal(env.calls.length, 1, 'same failed step exhausts its recovery allowance');
+  }
+});
+
+test('guard excludes unlisted and missing providers without mutating history', async () => {
+  for (const provider of ['omniai', 'xingchi-extra', undefined, '']) {
+    const env = setupNative(90, { config: resolveSettings({ providers: ['xingchi'] }) });
+    const revision = env.session.seq;
+    const next = async () => ({ kind: 'enter', messages: [] });
+    await env.controller.requestError({ ...env.payload, provider, failure: omniaiTurnLimit() }, next);
+    assert.equal(env.calls.length, 0);
+    assert.equal(env.session.seq, revision);
+  }
   const env = setupNative(90);
+  env.agent.model.current = () => undefined;
+  env.agent.options = {};
+  env.agent.session.requestHeader = () => undefined;
+  const revision = env.session.seq;
+  const decision = { kind: 'enter', messages: [] };
+  assert.equal(await env.controller.preStep({ ...env.payload, modelSelection: undefined }, async () => decision), decision);
+  let delegated = 0;
+  await env.controller.requestError({ ...env.payload, failure: omniaiTurnLimit() }, async () => { delegated++; });
+  assert.equal(delegated, 1);
+  assert.equal(env.calls.length, 0);
+  assert.equal(env.session.seq, revision);
+});
+
+test('failed persistence prevents turn-limit recovery and consumes its bounded allowance', async () => {
+  const env = setupNative(45, { flushHook: () => { throw new Error('storage unavailable'); } });
+  const payload = { ...env.payload, provider: 'omniai', failure: omniaiTurnLimit() };
+  let delegated = 0;
+  const next = async () => { delegated++; };
+  assert.equal(await env.controller.requestError(payload, next), undefined);
+  assert.equal(await env.controller.requestError(payload, next), undefined);
+  assert.equal(delegated, 2);
+  assert.equal(env.calls.length, 1);
+  assert.equal(env.flushes(), 1);
+});
+
+test('different route and ordinary 400 do not mutate or request a summary', async () => {
+  const env = setupNative(90, { config: resolveSettings({ providers: ['xingchi'] }) });
   const revision = env.session.seq;
   const decision = { kind: 'enter', messages: [] };
   assert.equal(await env.controller.preStep({ ...env.payload, modelSelection: { provider: 'other' } }, async () => decision), decision);
@@ -315,12 +410,12 @@ test('actual Cordis activation registers truthful status, attaches agents and cl
   ctx.provide('agentPresets', { serviceFor: () => env.native });
   ctx.provide('sessionProjections', { register: async () => ({ stateOf: session => ({ rows: rowsForEvents(session.snapshotEvents()) }) }) });
   ctx.provide('commands', { register: definition => { commands.push(definition); return () => { commands.splice(commands.indexOf(definition), 1); }; } });
-  const fiber = await ctx.plugin({ name: 'turn-guard-test', apply, inject: ['agents', 'sessionProjections'] }, {});
+  const fiber = await ctx.plugin({ name: 'turn-guard-test', apply, inject: ['agents', 'sessionProjections'] }, { providers: ['xingchi'] });
   assert.equal(fiber.state, 2);
   assert.equal(commands.length, 1);
   const status = await commands[0].handler({ agent: env.agent });
   assert.match(status.text, /自动摘要保护已就绪/);
-  assert.match(status.text, /v1\.0\.3/);
+  assert.match(status.text, /v1\.0\.6/);
   assert.match(status.text, /单次摘要取消期限：180 秒/);
   assert.match(status.text, /本次摘要总预算：420 秒/);
   assert.match(status.text, /瞬态摘要重试上限：1/);
@@ -332,13 +427,86 @@ test('actual Cordis activation registers truthful status, attaches agents and cl
   await fiber.dispose();
 });
 
+test('default wildcard status reports omniai ready and the full selected-route scope', async () => {
+  const ctx = new Context();
+  const env = setupNative(10);
+  env.agent.ctx = new Context();
+  env.agent.model.current = () => ({ provider: 'omniai', model: 'test' });
+  const commands = [];
+  ctx.provide('agents', { list: () => [env.agent] });
+  ctx.provide('agentPresets', { serviceFor: () => env.native });
+  ctx.provide('sessionProjections', { register: async () => ({ stateOf: session => ({ rows: rowsForEvents(session.snapshotEvents()) }) }) });
+  ctx.provide('commands', { register: definition => { commands.push(definition); return () => {}; } });
+  const fiber = await ctx.plugin({ name: 'turn-guard-wildcard-test', apply, inject: ['agents', 'sessionProjections'] }, {});
+  try {
+    assert.equal(fiber.state, 2);
+    const status = await commands[0].handler({ agent: env.agent });
+    assert.match(status.text, /自动摘要保护已就绪/);
+    assert.match(status.text, /当前路由：omniai/);
+    assert.match(status.text, /适用路由：所有已选择路由（\*）/);
+    const originalGet = env.agent.ctx.get;
+    try {
+      env.agent.ctx.get = () => { throw new Error('simulated backend initialization failure'); };
+      const failed = await commands[0].handler({ agent: env.agent });
+      assert.equal(failed.kind, 'success');
+      assert.match(failed.text, /摘要后端初始化失败/);
+      assert.match(failed.text, /原生摘要后端：不可用/);
+      assert.doesNotMatch(failed.text, /自动摘要保护已就绪/);
+    } finally {
+      env.agent.ctx.get = originalGet;
+    }
+  } finally {
+    await fiber.dispose();
+  }
+});
+
+test('checkpoint treats finish as terminal and never waits for extra stream chunks', async () => {
+  const { BlockAssembler, LlmError } = await hostImport('@deepseek-ai/dsh-llm');
+  const chunks = [
+    { type: 'block-start', index: 0, blockType: 'text' },
+    { type: 'text-delta', index: 0, text: 'Short checkpoint.' },
+    { type: 'block-end', index: 0, block: { type: 'text', text: 'Short checkpoint.' } },
+    { type: 'usage', usage: { inputTokens: 2, outputTokens: 4, totalTokens: 6 } },
+    { type: 'finish', reason: { kind: 'stop' } },
+  ];
+  let index = 0;
+  let requestedPastFinish = false;
+  let returned = false;
+  const stream = {
+    [Symbol.asyncIterator]() {
+      return {
+        async next() {
+          if (index < chunks.length) return { value: chunks[index++], done: false };
+          requestedPastFinish = true;
+          return new Promise(() => {});
+        },
+        async return() { returned = true; return { done: true }; },
+      };
+    },
+  };
+  const llm = { prepareCall: async request => ({ config: request, stream: () => stream }) };
+  const agent = { session: { id: 'test-session', requestHeader: () => ({ config: { provider: 'xingchi', model: 'test' } }) } };
+  let timer;
+  try {
+    const result = await Promise.race([
+      summarizeCheckpoint({ llm, BlockAssembler, LlmError, nativeConfig: {}, settings: cfg }, { messages: [{ role: 'user', content: [{ type: 'text', text: 'old history' }] }] }, agent, new AbortController().signal),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('checkpoint waited after finish')), 1000); }),
+    ]);
+    assert.equal(result.summary[0].text, 'Short checkpoint.');
+    assert.equal(requestedPastFinish, false);
+    assert.equal(returned, true);
+  } finally {
+    clearTimeout(timer);
+  }
+});
+
 test('manifest, localized resources, host schema and icon are complete without install scripts', () => {
   const root = fileURLToPath(new URL('../', import.meta.url));
   const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
   assert.equal(manifest.engines.dsh, '0.2.2-rc.5');
-  assert.equal(manifest.version, '1.0.3');
+  assert.equal(manifest.version, '1.0.6');
   assert.equal(manifest.scripts, undefined);
-  for (const file of ['index.js', 'guard.js', 'policy.js', 'cordis.patch.yml', 'README.md', 'locale/en.json', 'locale/zh.json', 'icon.svg']) assert.ok(existsSync(join(root, file)));
+  for (const file of ['index.js', 'guard.js', 'policy.js', 'checkpoint.js', 'cordis.patch.yml', 'README.md', 'locale/en.json', 'locale/zh.json', 'icon.svg']) assert.ok(existsSync(join(root, file)));
   for (const lang of ['en', 'zh']) {
     const meta = JSON.parse(readFileSync(join(root, `locale/${lang}.json`), 'utf8')).meta;
     assert.ok(meta.title.length > 3 && meta.description.includes('/turnguard'));

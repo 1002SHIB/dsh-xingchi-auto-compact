@@ -1,4 +1,4 @@
-import { countTurns, isTurnLimitFailure, needsCompaction, routeFor, selectRegion } from './policy.js';
+import { countTurns, isTurnLimitFailure, matchesProvider, needsCompaction, routeFor, selectRegion } from './policy.js';
 
 export class TurnGuardError extends Error {
   constructor(code, message, options) { super(message, options); this.name = 'TurnGuardError'; this.code = code; }
@@ -90,13 +90,17 @@ export function visibleRows(session, projectedRows) {
 export function createGuardController({ config, rowsFor, servicesFor, logger, onCompacted = () => {} }) {
   const recovering = new WeakMap();
   const active = new WeakSet();
-  const enabled = provider => config.providers.includes(provider);
+  const enabled = provider => matchesProvider(config, provider);
 
   async function reduce(agent, signal, pendingUsers, force) {
     signal.throwIfAborted();
     if (active.has(agent)) throw new TurnGuardError('BUSY', '会话正在生成摘要，请稍后继续。');
-    const services = servicesFor(agent);
+    const suppliedServices = servicesFor(agent);
+    const services = suppliedServices?.then ? await suppliedServices : suppliedServices;
+    signal.throwIfAborted();
     if (!services.compaction?.compactRegion) throw new TurnGuardError('NO_BACKEND', '当前代理未启用 DSH 原生摘要，轮数保护无法安全继续。');
+    // Backend activation may have yielded; recheck ownership before opening a transaction.
+    if (active.has(agent)) throw new TurnGuardError('BUSY', '会话正在生成摘要，请稍后继续。');
     active.add(agent);
     const deadline = Date.now() + config.summaryBudgetMs;
     let retries = 0;
@@ -135,29 +139,36 @@ export function createGuardController({ config, rowsFor, servicesFor, logger, on
           // quota or commit failure into a transient timeout. Only cancellation
           // caused by our own deadline may bypass the cancellation-code veto.
           const failure = timeout.signal.aborted ? new TurnGuardError('SUMMARY_TIMEOUT', timeout.signal.reason.message, { cause: error }) : error;
-          if (!isTransientSummaryFailure(failure, timeout.signal.aborted)) throw error;
+          const didNotShrink = !timeout.signal.aborted && /^summary is not smaller than the shadowed content \(/.test(String(error?.message));
+          if (!didNotShrink && !isTransientSummaryFailure(failure, timeout.signal.aborted)) throw error;
           if (!failedAttemptIsClosed(agent.session, firstSeq, nodes, generation)) throw new TurnGuardError('UNCONFIRMED_SUMMARY', '摘要事务未能确认安全结束，已停止自动重试；请检查会话状态。', { cause: error });
           lastFailure = new TurnGuardError('SUMMARY_FAILED', '自动摘要在限时重试后仍未完成；未摘要的历史已保留。请稍后重试，或检查摘要模型连接。', { cause: failure });
           if (retries >= config.maxSummaryRetries || Date.now() >= deadline) throw lastFailure;
-          const smaller = { ...selectionConfig, batchModel: Math.max(1, Math.floor(selectionConfig.batchModel / 2)), batchUser: Math.max(1, Math.floor(selectionConfig.batchUser / 2)), batchChars: Math.max(1, Math.floor(selectionConfig.batchChars / 2)) };
-          const retryRegion = selectRegion(rowsFor(agent.session), smaller, force);
+          // A small user-only prefix can yield a longer checkpoint forever.
+          // On this exact native shrink rejection, widen the complete prefix
+          // within upstream-safe turn limits, retaining the content-size target.
+          const retryConfig = didNotShrink
+            ? { ...selectionConfig, batchModel: Math.min(70, selectionConfig.batchModel * 2), batchUser: Math.min(12, selectionConfig.batchUser * 2) }
+            : { ...selectionConfig, batchModel: Math.max(1, Math.floor(selectionConfig.batchModel / 2)), batchUser: Math.max(1, Math.floor(selectionConfig.batchUser / 2)), batchChars: Math.max(1, Math.floor(selectionConfig.batchChars / 2)) };
+          const retryRegion = selectRegion(rowsFor(agent.session), retryConfig, force);
           const startPosition = nodes.indexOf(region.start);
           const endPosition = nodes.indexOf(region.end);
           const retryStart = retryRegion ? nodes.indexOf(retryRegion.start) : -1;
           const retryEnd = retryRegion ? nodes.indexOf(retryRegion.end) : -1;
-          const shrunk = startPosition >= 0 && endPosition >= startPosition && retryStart === startPosition && retryEnd >= retryStart && retryEnd < endPosition;
+          const comparable = startPosition >= 0 && endPosition >= startPosition && retryStart === startPosition && retryEnd >= retryStart;
+          const changedRange = comparable && (didNotShrink ? retryEnd > endPosition : retryEnd < endPosition);
+          if (didNotShrink && !changedRange) throw lastFailure;
           // A transient connection failure can also affect the smallest complete
-          // unit. The closed failed bracket and unchanged surface checked above
-          // make one bounded retry of that same native region safe.
-          const nextRegion = shrunk ? retryRegion : region;
+          // unit. Safe closure permits one bounded retry of that same region.
+          const nextRegion = changedRange ? retryRegion : region;
           const remainingBeforeDelay = deadline - Date.now();
           if (remainingBeforeDelay <= 500) throw lastFailure;
           retries++;
-          if (shrunk) selectionConfig = smaller;
+          if (changedRange) selectionConfig = retryConfig;
           await waitForRetry(signal, 500);
           signal.throwIfAborted();
           if (Date.now() >= deadline) throw lastFailure;
-          logger.warn(`turn guard: transient summary failure; retry ${retries}/${config.maxSummaryRetries} after a 500 ms backoff with ${shrunk ? 'a smaller' : 'the same complete'} native region (${nextRegion.model} model / ${nextRegion.user} user / ${nextRegion.chars} content characters)`);
+          logger.warn(`turn guard: ${didNotShrink ? 'non-shrinking checkpoint' : 'transient summary failure'}; retry ${retries}/${config.maxSummaryRetries} after a 500 ms backoff with ${changedRange ? (didNotShrink ? 'a wider' : 'a smaller') : 'the same complete'} native region (${nextRegion.model} model / ${nextRegion.user} user / ${nextRegion.chars} content characters)`);
           continue;
         } finally {
           clearTimeout(timer);
