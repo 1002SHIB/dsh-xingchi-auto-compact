@@ -4,7 +4,11 @@
 
 这是自动运行的 **Host 插件，不是 skill**。安装到一个 DSH 配置后，给该配置当前及随后创建的 Agent 接入保护，切换工作目录不需要重新安装。不同电脑、不同 DSH 配置需要分别安装。
 
-仓库：[1002SHIB/dsh-xingchi-auto-compact](https://github.com/1002SHIB/dsh-xingchi-auto-compact)。当前插件版本：**1.0.6**。
+仓库：[1002SHIB/dsh-xingchi-auto-compact](https://github.com/1002SHIB/dsh-xingchi-auto-compact)。当前插件版本：**1.0.7**。
+
+## 1.0.7 恢复修复
+
+补充摘要后端访问所需的 `llm` 依赖声明，修复旧会话触发自动摘要时的 `cannot get property "llm" without inject`。后端初始化失败会保留原始原因并显示专用诊断；调用方取消仍保留取消原因。升级已安装的插件后，如插件管理器提示需要重启，请完整退出并重新启动 DSH。
 
 ## 先看这几点
 
@@ -67,7 +71,7 @@ Write-Output $pluginPath
 
 这是本地状态命令，不会发送模型请求或修改模型对话历史。确认输出包含：
 
-- 插件版本为 `v1.0.6`，并显示单次摘要取消期限、总预算和瞬态重试上限；
+- 插件版本为 `v1.0.7`，并显示单次摘要取消期限、总预算和瞬态重试上限；
 - 当前路由为实际使用的供应商（例如 `omniai`），适用路由显示“所有已选择路由（*）”或你配置的名单；
 - “当前会话的自动摘要保护已就绪”；
 - “原生摘要后端：可用”。
@@ -149,7 +153,7 @@ git -C $pluginPath pull --ff-only
 
 ### 为什么其他模型不触发？
 
-1.0.6 默认覆盖所有已选择路由，无需逐个添加供应商名称。如果之前自定义了 `providers`，该精确名单仍然有效；使用 `/turnguard` 检查实际配置。只有错误明确含有 `session_turn_limit_exceeded` 才触发错误恢复，普通 HTTP 400、额度、鉴权和限流不会被当作会话轮数上限。
+1.0.7 默认覆盖所有已选择路由，无需逐个添加供应商名称。如果之前自定义了 `providers`，该精确名单仍然有效；使用 `/turnguard` 检查实际配置。只有错误明确含有 `session_turn_limit_exceeded` 才触发错误恢复，普通 HTTP 400、额度、鉴权和限流不会被当作会话轮数上限。
 
 ### 为什么仍可能出现上限错误？
 
@@ -179,6 +183,8 @@ git -C $pluginPath pull --ff-only
 
 ## 六、验证范围与开发说明
 
+**1.0.7** 在当前 DSH Desktop **0.2.2-rc.5** / Electron 44.7.0 / Node 24.21.0 下完成 **64 项测试，全部通过**。新增回归通过真实 Cordis Service 的调用方上下文复现旧版缺少 `llm` 依赖的原始错误，再由实际插件完成内存历史恢复后的摘要、保存调用及回放一致性验证；同时验证新会话不调用摘要、同步或异步后端初始化失败保留历史、调用方取消保留原始原因。网络与保存使用受控替身，未向用户的旧会话发送消息或写入日志；仍需在运行中加载修复版后，在实际旧会话中确认。
+
 **1.0.6** 在当前 DSH Desktop **0.2.2-rc.5** / Electron 44.7.0 / Node 24.21.0 下完成 **59 项测试，全部通过**。新增验证包括用户提供的完整 omniai 上限错误、任意路由保护、精确名单与缺失路由排除、有界嵌套错误识别、保存完成前禁止重试、保存失败后的次数限制，以及状态命令的全路由显示和后端初始化失败诊断。桌面模式导入和 bundle 配置校验也已通过。网络使用受控替身，未进行真实 omniai 连续 100 轮验证。
 
 **1.0.5** 已在安装的 DSH Desktop **0.2.2-rc.5** / Electron 44.7.0 / Node 24.21.0 运行时完成 **53 项测试，全部通过**。新增测试覆盖原始 SSE 终态后连接不关闭、`response.done` 状态映射、拆字节 UTF-8/CRLF/多行 data/无末尾空行、缺失或矛盾终态、取消与读错误，以及真实 BasicCompactionEngine 子类的提交、失败保留和回放。
@@ -187,7 +193,7 @@ git -C $pluginPath pull --ff-only
 
 回归测试采用实际 DSH/SDK/压缩事务，网络及 token 度量使用受控替身；上述额外验证调用真实 Xingchi 接口。该实测验证当前配置可以完成这份历史的摘要，并不能证明原事故当时缺失终态的具体网络原因。**尚未完成真实接口连续满 100 次模型回复的长时间验证，也不能修复服务器实际未发送终态的断流。**
 
-源码为 JavaScript ES modules，无需编译。`tests/verify.mjs` 需要使用已安装 DSH 对应的运行时执行，并从该安装解析其内部依赖；普通系统 Node.js 不一定能解析 Desktop 的 ASAR 内模块。
+源码为 JavaScript ES modules，无需编译。`tests/verify.mjs` 是完整测试入口，会一并加载 Responses 和旧会话依赖恢复回归，共 64 项测试。需要使用已安装 DSH 对应的运行时执行，并从该安装解析其内部依赖；普通系统 Node.js 不一定能解析 Desktop 的 ASAR 内模块。
 
 | 文件 | 用途 |
 | --- | --- |
@@ -199,7 +205,8 @@ git -C $pluginPath pull --ff-only
 | `responses.js` | 摘要专用 SSE 分帧、严格终态校验、done 状态映射与读取终止 |
 | `cordis.patch.yml` | bundle 安装项与默认配置 |
 | `locale/` | 中文、英文插件元数据 |
-| `tests/verify.mjs` | 策略、原生事务和生命周期测试 |
+| `tests/verify.mjs` | 完整测试入口，含策略、原生事务和生命周期测试 |
+| `tests/restore-dependencies.mjs` | Cordis 依赖隔离、旧会话恢复和初始化失败回归 |
 
 ## 许可证
 

@@ -23,7 +23,7 @@ const checkpointRuntime = {
 };
 checkpointRuntime.LlmRuntime = (await import(pathToFileURL(hostRequire.resolve('@deepseek-ai/dsh-llm')).href)).default;
 export const name = 'xingchi-auto-compact';
-export const inject = ['agents', 'sessionProjections'];
+export const inject = ['agents', 'sessionProjections', 'llm'];
 export const Config = z.object({
   providers: z.array(z.string()).default(DEFAULTS.providers),
   modelTrigger: z.number().step(1).min(1).max(90).default(DEFAULTS.modelTrigger),
@@ -144,9 +144,9 @@ export async function apply(ctx, input = {}) {
           backendFailed = true;
         }
         const status = !targeted ? '当前路由不在适用范围，本会话未启用轮数保护' : backendFailed ? '摘要后端初始化失败，请检查摘要模型配置与插件日志后重试' : !backend ? '原生摘要后端不可用，当前无法执行自动摘要' : '当前会话的自动摘要保护已就绪';
-        return { kind: 'success', text: `多路由自动摘要插件 v1.0.6 已加载；${status}。当前路由：${provider ?? '未选择'}；适用路由：${(config.providers.includes('*') ? '所有已选择路由（*）' : config.providers.join('、'))}；触发阈值：${config.modelTrigger} 次模型回复或 ${config.userTrigger} 条用户角色消息（会提前预留即将加入的上下文）；当前：${counts.model} 次模型回复、${counts.user} 条用户角色消息；摘要批次目标：最多 ${config.batchModel} 次模型回复、${config.batchUser} 条用户角色消息、${config.batchChars} 个内容字符（完整工具单元可能超出字符目标）；单次摘要取消期限：${config.summaryTimeoutMs / 1000} 秒；本次摘要总预算：${config.summaryBudgetMs / 1000} 秒；瞬态摘要重试上限：${config.maxSummaryRetries}（协作式取消，不是硬性墙钟限制）；原生摘要后端：${backend ? '可用' : '不可用'}；本次插件运行已完成 ${summaryCount} 个摘要批次。` };
+        return { kind: 'success', text: `多路由自动摘要插件 v1.0.7 已加载；${status}。当前路由：${provider ?? '未选择'}；适用路由：${(config.providers.includes('*') ? '所有已选择路由（*）' : config.providers.join('、'))}；触发阈值：${config.modelTrigger} 次模型回复或 ${config.userTrigger} 条用户角色消息（会提前预留即将加入的上下文）；当前：${counts.model} 次模型回复、${counts.user} 条用户角色消息；摘要批次目标：最多 ${config.batchModel} 次模型回复、${config.batchUser} 条用户角色消息、${config.batchChars} 个内容字符（完整工具单元可能超出字符目标）；单次摘要取消期限：${config.summaryTimeoutMs / 1000} 秒；本次摘要总预算：${config.summaryBudgetMs / 1000} 秒；瞬态摘要重试上限：${config.maxSummaryRetries}（协作式取消，不是硬性墙钟限制）；原生摘要后端：${backend ? '可用' : '不可用'}；本次插件运行已完成 ${summaryCount} 个摘要批次。` };
       },
     });
   });
-  ctx.logger.info(`Xingchi turn guard v1.0.6 active: providers=${config.providers.join(',')} modelTrigger=${config.modelTrigger} userTrigger=${config.userTrigger} attached=${attachments.size}`);
+  ctx.logger.info(`Xingchi turn guard v1.0.7 active: providers=${config.providers.join(',')} modelTrigger=${config.modelTrigger} userTrigger=${config.userTrigger} attached=${attachments.size}`);
 }

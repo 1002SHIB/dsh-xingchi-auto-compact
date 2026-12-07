@@ -15,6 +15,7 @@ const { Session } = await hostImport('@deepseek-ai/dsh-session');
 const { BasicCompactionEngine } = await hostImport('@deepseek-ai/dsh-compaction-basic');
 const { Context } = await hostImport('@deepseek-ai/cordis');
 await import('./responses.mjs');
+await import('./restore-dependencies.mjs');
 const cfg = resolveSettings();
 const log = { info() {}, warn() {} };
 let nextId = 0;
@@ -415,7 +416,7 @@ test('actual Cordis activation registers truthful status, attaches agents and cl
   assert.equal(commands.length, 1);
   const status = await commands[0].handler({ agent: env.agent });
   assert.match(status.text, /自动摘要保护已就绪/);
-  assert.match(status.text, /v1\.0\.6/);
+  assert.match(status.text, /v1\.0\.7/);
   assert.match(status.text, /单次摘要取消期限：180 秒/);
   assert.match(status.text, /本次摘要总预算：420 秒/);
   assert.match(status.text, /瞬态摘要重试上限：1/);
@@ -504,7 +505,7 @@ test('manifest, localized resources, host schema and icon are complete without i
   const root = fileURLToPath(new URL('../', import.meta.url));
   const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
   assert.equal(manifest.engines.dsh, '0.2.2-rc.5');
-  assert.equal(manifest.version, '1.0.6');
+  assert.equal(manifest.version, '1.0.7');
   assert.equal(manifest.scripts, undefined);
   for (const file of ['index.js', 'guard.js', 'policy.js', 'checkpoint.js', 'cordis.patch.yml', 'README.md', 'locale/en.json', 'locale/zh.json', 'icon.svg']) assert.ok(existsSync(join(root, file)));
   for (const lang of ['en', 'zh']) {

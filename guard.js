@@ -95,8 +95,14 @@ export function createGuardController({ config, rowsFor, servicesFor, logger, on
   async function reduce(agent, signal, pendingUsers, force) {
     signal.throwIfAborted();
     if (active.has(agent)) throw new TurnGuardError('BUSY', '会话正在生成摘要，请稍后继续。');
-    const suppliedServices = servicesFor(agent);
-    const services = suppliedServices?.then ? await suppliedServices : suppliedServices;
+    let services;
+    try {
+      const suppliedServices = servicesFor(agent);
+      services = suppliedServices?.then ? await suppliedServices : suppliedServices;
+    } catch (error) {
+      signal.throwIfAborted();
+      throw new TurnGuardError('BACKEND_INIT_FAILED', '自动摘要后端初始化失败，请检查插件依赖与摘要模型配置后重试；历史未改动。', { cause: error });
+    }
     signal.throwIfAborted();
     if (!services.compaction?.compactRegion) throw new TurnGuardError('NO_BACKEND', '当前代理未启用 DSH 原生摘要，轮数保护无法安全继续。');
     // Backend activation may have yielded; recheck ownership before opening a transaction.
